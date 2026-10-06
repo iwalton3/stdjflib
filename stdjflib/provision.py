@@ -774,9 +774,30 @@ def libraries_from_manifest(root: str) -> dict:
             if os.path.isdir(os.path.join(root, name))}
 
 
+def _for_library(setting: bool | frozenset, name: str) -> bool:
+    """True, False, or the set of library names it is on for."""
+    return name in setting if isinstance(setting, frozenset) else setting
+
+
+def check_library_names(wanted: dict, **settings) -> None:
+    """Refuse a library name that is not built, before touching the server.
+
+    A misspelt name would otherwise turn the option off everywhere, and the
+    only symptom is a scan that quietly produced nothing.
+    """
+    for option, setting in settings.items():
+        if isinstance(setting, frozenset):
+            unknown = sorted(setting - set(wanted))
+            if unknown:
+                raise ValueError(
+                    f"{option}: no library named {', '.join(unknown)}; "
+                    f"built: {', '.join(sorted(wanted))}")
+
+
 def provision(jf: Jellyfin, root: str, *, admin_password: str,
               server_name: str = "stdjflib QA",
-              chapter_images: bool = False, trickplay: bool = False,
+              chapter_images: bool | frozenset = False,
+              trickplay: bool | frozenset = False,
               replace: bool = False, scan: bool = True,
               media_root: str | None = None, still_alive=None,
               live_tv_url: str | None = None, tuner_type: str = "m3u",
@@ -805,6 +826,8 @@ def provision(jf: Jellyfin, root: str, *, admin_password: str,
     # necessarily where this script read the manifest from.
     server_root = media_root or root
     wanted = libraries_from_manifest(root)
+    check_library_names(wanted, chapter_images=chapter_images,
+                         trickplay=trickplay)
     existing = {f["Name"] for f in jf.virtual_folders()}
 
     say(f"Libraries ({len(wanted)})")
@@ -816,8 +839,8 @@ def provision(jf: Jellyfin, root: str, *, admin_password: str,
             jf.remove_library(name)
         jf.add_library(name, kind, [os.path.join(server_root, name)],
                        library_options(
-                           chapter_images=chapter_images,
-                           trickplay=trickplay,
+                           chapter_images=_for_library(chapter_images, name),
+                           trickplay=_for_library(trickplay, name),
                            auto_collection=name == config.AUTO_COLLECTION_LIBRARY))
         say(f"  + {name} ({kind})")
 

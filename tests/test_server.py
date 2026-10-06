@@ -102,6 +102,60 @@ class TestLibraryOptions(unittest.TestCase):
         self.assertTrue(on["EnableTrickplayImageExtraction"])
 
 
+
+class TestPerLibraryExtraction(unittest.TestCase):
+    """`--trickplay [LIBRARY]`: the full tier takes hours, one library minutes."""
+
+    def parse(self, *argv):
+        from stdjflib import cli
+        args = cli._parser().parse_args(["serve", "/lib", *argv])
+        return cli._provision_kwargs(args)
+
+    def test_absent_is_off_bare_is_everywhere(self):
+        self.assertIs(self.parse()["trickplay"], False)
+        self.assertIs(self.parse("--trickplay")["trickplay"], True)
+
+    def test_named_libraries_only(self):
+        kw = self.parse("--trickplay", "Movies", "--trickplay", "Test Media",
+                        "--chapter-images", "Movies")
+        self.assertEqual(kw["trickplay"], frozenset({"Movies", "Test Media"}))
+        self.assertEqual(kw["chapter_images"], frozenset({"Movies"}))
+
+    def test_bare_alongside_a_name_still_means_everywhere(self):
+        self.assertIs(self.parse("--trickplay", "--trickplay", "Movies")
+                      ["trickplay"], True)
+
+    def test_each_library_gets_its_own_answer(self):
+        on = frozenset({"Movies"})
+        self.assertTrue(provision._for_library(on, "Movies"))
+        self.assertFalse(provision._for_library(on, "Bulk Movies"))
+        self.assertTrue(provision._for_library(True, "Bulk Movies"))
+        self.assertFalse(provision._for_library(False, "Movies"))
+
+    def test_a_misspelt_library_is_refused(self):
+        """Else the option is silently off everywhere."""
+        wanted = {"Movies": "movies", "Shows": "tvshows"}
+        provision.check_library_names(wanted, trickplay=frozenset({"Movies"}),
+                                      chapter_images=True)
+        with self.assertRaisesRegex(ValueError, "trickplay: no library named Movie;"):
+            provision.check_library_names(wanted, trickplay=frozenset({"Movie"}))
+
+    def test_refused_before_fresh_wipes_the_state(self):
+        from stdjflib import cli
+        with tempfile.TemporaryDirectory() as state:
+            args = cli._parser().parse_args(
+                ["serve", "/nonexistent-lib", "--on-host", "--state", state,
+                 "--fresh", "--trickplay", "Movie"])
+            with mock.patch.object(cli.shutil, "rmtree") as rmtree, \
+                    mock.patch.object(cli.jfserver, "port_in_use",
+                                      return_value=False), \
+                    mock.patch.object(cli, "_build_server",
+                                      side_effect=RuntimeError("went on")), \
+                    mock.patch("sys.stderr"):
+                self.assertEqual(cli._serve(args), 1)
+        rmtree.assert_not_called()
+
+
 class TestRemoteProviders(unittest.TestCase):
     def test_the_known_remote_providers_are_listed(self):
         """Names as the server reports them, not as it names the plugins."""

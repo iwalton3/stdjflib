@@ -133,10 +133,15 @@ def _parser() -> argparse.ArgumentParser:
                         help="do not trigger a library scan")
         sp.add_argument("--replace-libraries", action="store_true",
                         help="delete and recreate libraries that already exist")
-        sp.add_argument("--chapter-images", action="store_true",
-                        help="extract chapter images during the scan (slow)")
-        sp.add_argument("--trickplay", action="store_true",
-                        help="generate trickplay tiles during the scan (very slow)")
+        sp.add_argument("--chapter-images", action="append", nargs="?",
+                        const=ALL_LIBRARIES, metavar="LIBRARY",
+                        help="extract chapter images during the scan (slow); "
+                             "name a library to limit it, repeat for more")
+        sp.add_argument("--trickplay", action="append", nargs="?",
+                        const=ALL_LIBRARIES, metavar="LIBRARY",
+                        help="generate trickplay tiles during the scan (very "
+                             "slow: hours for the full tier); name a library "
+                             "to limit it, repeat for more")
         sp.add_argument("--server-name", default="stdjflib QA",
                         help="the name the server reports")
         sp.add_argument("--autodiscovery", action="store_true",
@@ -678,10 +683,35 @@ def _handover(args, url: str, password: str, path: str) -> None:
     _print_connection(url, password, published)
 
 
+ALL_LIBRARIES = "*"
+
+
+def _library_choice(given: list | None) -> bool | frozenset:
+    """A repeatable `--flag [LIBRARY]`: absent, every library, or those named."""
+    if not given:
+        return False
+    if ALL_LIBRARIES in given:
+        return True
+    return frozenset(given)
+
+
+def _bad_library_names(args) -> bool:
+    """Say so and return True for a misspelt library, before --fresh wipes."""
+    try:
+        provision.check_library_names(
+            provision.libraries_from_manifest(os.path.abspath(args.root)),
+            **{k: v for k, v in _provision_kwargs(args).items()
+               if k in ("chapter_images", "trickplay")})
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return True
+    return False
+
+
 def _provision_kwargs(args) -> dict:
     return {
-        "chapter_images": args.chapter_images,
-        "trickplay": args.trickplay,
+        "chapter_images": _library_choice(args.chapter_images),
+        "trickplay": _library_choice(args.trickplay),
         "replace": args.replace_libraries,
         "scan": not args.no_scan,
         "server_name": args.server_name,
@@ -696,6 +726,8 @@ def cmd_provision(args) -> int:
 
 
 def _provision_run(args) -> int:
+    if _bad_library_names(args):
+        return 1
     root = os.path.abspath(args.root)
     state = config.runtime_dir(root, "faketv")
     fake = None
@@ -743,6 +775,8 @@ def cmd_serve(args) -> int:
 
 
 def _serve(args) -> int:
+    if _bad_library_names(args):
+        return 1
     root = os.path.abspath(args.root)
     state = os.path.abspath(args.state or config.runtime_dir(root, "jellyfin"))
     artifacts = os.path.abspath(args.artifacts or state + "-build")
@@ -960,6 +994,8 @@ def cmd_container(args) -> int:
 
 
 def _container_run(args) -> int:
+    if _bad_library_names(args):
+        return 1
     root = os.path.abspath(args.root)
     state = os.path.abspath(args.state or config.runtime_dir(root, "container"))
     try:
