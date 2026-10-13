@@ -740,10 +740,10 @@ def _structure() -> list[Recipe]:
             key="x-external-audio", title="Two embedded, two external audio",
             duration=30,
             notes="Two muxed tracks (English, default; Français) and two .mka "
-                  "sidecars (Deutsch, 日本語), each its own pitch. The external ones "
-                  "come after the embedded ones in the server's numbering but are "
-                  "not in the file the player opens, so a client that counts them "
-                  "as file tracks selects the wrong one or none.",
+                  "sidecars (Deutsch, 日本語), each its own pitch. The server numbers "
+                  "external streams FIRST, ahead of the video and the muxed tracks, "
+                  "and they are not in the file the player opens — so a client that "
+                  "counts them as file tracks shifts every track it selects.",
             audios=(
                 Audio(lang="eng", title="English", default=True, tone=440),
                 Audio(lang="fra", title="Français", tone=523),
