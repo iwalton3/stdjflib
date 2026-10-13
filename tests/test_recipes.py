@@ -73,7 +73,13 @@ class TestMatrix(unittest.TestCase):
         keys = {r.key for r in recipes.all_recipes()}
         for required in ("v-h264-high10", "v-hevc-main10", "v-av1",
                          "a-truehd-51", "a-dts-51", "s-vobsub", "h-hdr10",
-                         "i-1080i25", "r-anamorphic-pal", "x-chapters"):
+                         "i-1080i25", "r-anamorphic-pal", "x-chapters",
+                         # Sidecar delivery: what a client's subtitle and
+                         # audio profiles decide between direct play and a
+                         # transcode for.
+                         "s-pgs", "s-pgs-external", "s-mks-text", "s-mks-pgs",
+                         "s-mks-vobsub", "s-mks-multi", "x-external-audio",
+                         "x-external-audio-default"):
             self.assertIn(required, keys)
 
         groups = {r.group for r in recipes.all_recipes()}

@@ -169,6 +169,64 @@ class TestCommandAssembly(unittest.TestCase):
         argv = self._cmd("v-h264-main")
         self.assertIn("-t", argv)
 
+    def test_external_audio_stays_out_of_the_mux(self):
+        """Two of x-external-audio's four tracks are sidecars, not inputs."""
+        argv = self._cmd("x-external-audio")
+        sources = [a for a in argv if a.startswith("aevalsrc=")]
+        self.assertEqual(len(sources), 2)
+        joined = " ".join(argv)
+        self.assertIn("language=fra", joined)
+        self.assertNotIn("language=deu", joined)
+        self.assertNotIn("-c:a:2", joined)
+
+
+class TestSidecars(unittest.TestCase):
+    def _rec(self, key):
+        return {r.key: r for r in recipes.all_recipes()}[key]
+
+    def test_one_stream_mks_is_named_like_any_sidecar(self):
+        rec = self._rec("s-mks-pgs")
+        names = [os.path.basename(p) for p, _k, _c in
+                 generate.sidecar_expectations(rec, "/x/s-mks-pgs.mkv")]
+        self.assertEqual(names, ["s-mks-pgs.eng.mks"])
+
+    def test_several_streams_share_one_bare_mks(self):
+        """Filename flags are read only for a one-stream file, so a shared
+        file carries no language in its name -- each stream has its own."""
+        rec = self._rec("s-mks-multi")
+        [(path, kind, codecs)] = generate.sidecar_expectations(
+            rec, "/x/s-mks-multi.mkv")
+        self.assertEqual(os.path.basename(path), "s-mks-multi.mks")
+        self.assertEqual(codecs, ("subrip", "ass", "hdmv_pgs_subtitle"))
+
+    def test_default_flag_reaches_the_sup_and_mka_names(self):
+        sup = generate.sidecar_expectations(self._rec("s-pgs-external"),
+                                            "/x/a.mkv")
+        mka = generate.sidecar_expectations(
+            self._rec("x-external-audio-default"), "/x/b.mkv")
+        self.assertEqual([os.path.basename(p) for p, _k, _c in sup],
+                         ["a.eng.default.sup"])
+        self.assertEqual([os.path.basename(p) for p, _k, _c in mka],
+                         ["b.spa.default.mka"])
+
+    def test_mks_copies_bitmaps_and_encodes_text(self):
+        """PGS has no encoder at all, so anything but copy fails the build."""
+        rec = self._rec("s-mks-multi")
+        tracks = [(s, f"/w/sub{i}") for i, s in enumerate(rec.subs)]
+        argv = generate.mks_command(tracks, "/x/out.mks")
+        self.assertEqual(argv[argv.index("-c:s:0") + 1], "subrip")
+        self.assertEqual(argv[argv.index("-c:s:1") + 1], "ass")
+        self.assertEqual(argv[argv.index("-c:s:2") + 1], "copy")
+        self.assertEqual(argv[-3:], ["-f", "matroska", "/x/out.mks"])
+
+    def test_audio_sidecar_is_one_tagged_track(self):
+        rec = self._rec("x-external-audio")
+        a = [t for t in rec.audios if t.external][0]
+        argv = generate.audio_sidecar_command(rec, a, "/x/out.mka")
+        self.assertEqual(sum(1 for x in argv if x == "-i"), 1)
+        self.assertIn(f"language={a.lang}", argv)
+        self.assertEqual(argv[-3:], ["-f", "matroska", "/x/out.mka"])
+
 
 class TestConfig(unittest.TestCase):
     def test_rejects_unknown_tier(self):

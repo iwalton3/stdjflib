@@ -1,13 +1,14 @@
-"""Subtitle text generation, and the VobSub binary format.
+"""Subtitle text generation, and the VobSub and PGS binary formats.
 
-The VobSub tests matter more than they look: it is a format written by hand
-here, and a wrong nibble produces a file that still parses and renders
-garbage. `test_roundtrip_rle` is the one that would catch that.
+The VobSub and PGS tests matter more than they look: both formats are written
+by hand here, and a wrong byte produces a file that still parses and renders
+garbage. The round trips through a decoder written in the test are the ones
+that would catch that.
 """
 
 import unittest
 
-from stdjflib import subs, vobsub
+from stdjflib import pgs, subs, vobsub
 
 
 class TestCues(unittest.TestCase):
@@ -188,3 +189,131 @@ class TestVobsubFraming(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _pgs_segments(data: bytes) -> list[tuple[int, int, bytes]]:
+    """``(type, pts, payload)`` for each segment, read the way a demuxer does."""
+    out, pos = [], 0
+    while pos < len(data):
+        assert data[pos:pos + 2] == b"PG", f"no magic at {pos}"
+        pts = int.from_bytes(data[pos + 2:pos + 6], "big")
+        kind = data[pos + 10]
+        size = int.from_bytes(data[pos + 11:pos + 13], "big")
+        out.append((kind, pts, data[pos + 13:pos + 13 + size]))
+        pos += 13 + size
+    return out
+
+
+def _pgs_decode_rle(data: bytes, width: int) -> list[list[int]]:
+    """A reference decoder for the PGS RLE, after ffmpeg's pgssubdec."""
+    rows, line, i = [], [], 0
+    while i < len(data):
+        b = data[i]
+        i += 1
+        if b:
+            line.append(b)
+            continue
+        flags = data[i]
+        i += 1
+        if flags == 0:                  # end of line
+            assert len(line) == width, (len(line), width)
+            rows.append(line)
+            line = []
+            continue
+        count = flags & 0x3F
+        if flags & 0x40:
+            count = (count << 8) | data[i]
+            i += 1
+        color = 0
+        if flags & 0x80:
+            color = data[i]
+            i += 1
+        line += [color] * count
+    return rows
+
+
+class TestPgs(unittest.TestCase):
+    ROWS = [
+        [0] * 40,
+        [0] * 10 + [1] * 20 + [0] * 10,
+        [2] * 40,
+        [0, 1, 2, 1] * 10,
+        [1, 1] + [0] * 38,
+        [0] * 39 + [2],
+    ]
+
+    def test_roundtrip_rle(self):
+        """Every run form: single, doubled, short and long, colour 0 and not."""
+        self.assertEqual(_pgs_decode_rle(pgs.encode_rle(self.ROWS), 40),
+                         self.ROWS)
+
+    def test_long_runs_take_the_14_bit_form(self):
+        rows = [[0] * 300, [1] * 300, [2] * 70 + [0] * 230]
+        self.assertEqual(_pgs_decode_rle(pgs.encode_rle(rows), 300), rows)
+
+    def test_a_display_set_and_its_clear(self):
+        data = pgs.display_set(self.ROWS, 0, 600, 1280, 720, 1.0, 3.0, 0)
+        segs = _pgs_segments(data)
+        self.assertEqual([k for k, _p, _d in segs],
+                         [pgs.PCS, pgs.WDS, pgs.PDS, pgs.ODS, pgs.END,
+                          pgs.PCS, pgs.WDS, pgs.END])
+        self.assertEqual({p for _k, p, _d in segs[:5]}, {90000})
+        self.assertEqual({p for _k, p, _d in segs[5:]}, {270000})
+        # The show composes one object; the clear composes none.
+        self.assertEqual(segs[0][2][10], 1)
+        self.assertEqual(segs[5][2][10], 0)
+
+    def test_object_length_counts_its_dimensions(self):
+        """The 24-bit length covers width and height as well as the RLE."""
+        data = pgs.display_set(self.ROWS, 0, 600, 1280, 720, 1.0, 3.0, 0)
+        ods = [d for k, _p, d in _pgs_segments(data) if k == pgs.ODS][0]
+        self.assertEqual(ods[3], 0xC0)          # first and last fragment
+        length = int.from_bytes(ods[4:7], "big")
+        self.assertEqual(length, len(ods) - 7)
+        w, h = int.from_bytes(ods[7:9], "big"), int.from_bytes(ods[9:11], "big")
+        self.assertEqual((w, h), (40, len(self.ROWS)))
+        self.assertEqual(_pgs_decode_rle(ods[11:], w), self.ROWS)
+
+    def test_a_large_object_is_split_and_reassembles(self):
+        """Past 64 KiB the object spans several ODS segments."""
+        rows = [[1, 2] * 600 for _ in range(120)]   # alternating: no runs
+        data = pgs.display_set(rows, 0, 0, 1200, 720, 0.0, 1.0, 0)
+        frags = [d for k, _p, d in _pgs_segments(data) if k == pgs.ODS]
+        self.assertGreater(len(frags), 1)
+        self.assertEqual(frags[0][3], 0x80)
+        self.assertEqual(frags[-1][3], 0x40)
+        body = frags[0][7:] + b"".join(f[4:] for f in frags[1:])
+        self.assertEqual(int.from_bytes(frags[0][4:7], "big"), len(body))
+        self.assertEqual(_pgs_decode_rle(body[4:], 1200), rows)
+
+    def test_the_stream_starts_at_zero(self):
+        """ffmpeg rebases a muxed .sup by its first timestamp, so a file
+        whose first segment is the first cue moved every cue early by that
+        much -- in the embedded and .mks fixtures, not the sidecar."""
+        import os
+        import tempfile
+        from unittest import mock
+
+        fd, path = tempfile.mkstemp(suffix=".sup")
+        os.close(fd)
+        try:
+            with mock.patch.object(pgs.vobsub, "rasterise",
+                                   return_value=self.ROWS):
+                pgs.write([(1.0, 3.0, "a"), (5.0, 7.0, "b")], path, 1280, 720,
+                          "unused.ttf")
+            with open(path, "rb") as fh:
+                segs = _pgs_segments(fh.read())
+        finally:
+            os.unlink(path)
+        self.assertEqual(segs[0][:2], (pgs.PCS, 0))
+        self.assertEqual(segs[0][2][10], 0)         # composes nothing
+        shows = [p for k, p, d in segs if k == pgs.PCS and d[10] == 1]
+        self.assertEqual(shows, [90000, 450000])
+
+    def test_background_is_transparent(self):
+        """An opaque index 0 paints a bar across the whole object rectangle."""
+        data = pgs.display_set(self.ROWS, 0, 600, 1280, 720, 1.0, 3.0, 0)
+        pds = [d for k, _p, d in _pgs_segments(data) if k == pgs.PDS][0]
+        entries = {pds[i]: pds[i + 1:i + 5] for i in range(2, len(pds), 5)}
+        self.assertEqual(entries[0][3], 0)
+        self.assertEqual(entries[1][3], 255)

@@ -46,14 +46,23 @@ class Audio:
     default: bool = False
     bitrate: str | None = None
     tone: int = 440  # Hz, so you can hear which track you are on
+    # A sidecar `<base>.<lang>[.default].mka` instead of a muxed track.
+    # Jellyfin attaches it as an external audio stream, which it never
+    # direct-plays: selecting one always transcodes (`AudioIsExternal`).
+    external: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
 class Sub:
-    codec: str = "subrip"           # subrip|ass|webvtt|mov_text|dvdsub|dvbsub|xsub
+    codec: str = "subrip"           # subrip|ass|webvtt|mov_text|dvdsub|dvbsub|xsub|pgssub
     lang: str = "eng"
     title: str = ""
     external: bool = False
+    # External only: wrap the track in a Matroska subtitle file (`.mks`)
+    # rather than writing its native sidecar. Every `mks` track of a recipe
+    # goes into the SAME file -- one stream is named like any sidecar, several
+    # are `<base>.mks` and Jellyfin reads each stream's language from inside.
+    mks: bool = False
     forced: bool = False
     default: bool = False
     script: str = "latin"           # which sample text to use
@@ -465,6 +474,72 @@ def _subtitles() -> list[Recipe]:
             ),
             tier="standard", **common,
         ),
+        # PGS. Written by `pgs.py`, since ffmpeg can mux it but not encode it.
+        Recipe(
+            key="s-pgs", title="PGS (Blu-ray image subtitles)",
+            notes="Blu-ray bitmap subtitles muxed into MKV — the bitmap format most "
+                  "rips carry today. Like VobSub it cannot become text, so the "
+                  "server either hands the client the bitmaps or burns them in.",
+            subs=(Sub(codec="pgssub", lang="eng", title="English (PGS)"),),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="s-pgs-external", title="PGS sidecar (.sup), default",
+            notes="A .sup beside the video, flagged default in its filename so the "
+                  "server selects it on its own. A client whose device profile lists "
+                  "PGS as Embed only gets it burned in — a full transcode of a file "
+                  "that would otherwise direct-play — because an Embed profile never "
+                  "applies to an external stream.",
+            subs=(Sub(codec="pgssub", lang="eng", title="English (PGS)",
+                      external=True, default=True),),
+            tier="standard", **common,
+        ),
+        # Matroska subtitle sidecars. Jellyfin extracts these like embedded
+        # streams rather than serving the file, and treats a VobSub .mks as its
+        # own delivery format (StreamBuilder.IsVobSubMksProfile, 12.0+).
+        Recipe(
+            key="s-mks-text", title="ASS in a .mks sidecar",
+            notes="A text subtitle wrapped in a Matroska subtitle file instead of "
+                  "sitting beside the video as .ass. Same track, different "
+                  "container, and the server has to extract it to serve it.",
+            subs=(Sub(codec="ass", lang="eng", title="Styled", external=True,
+                      mks=True),),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="s-mks-pgs", title="PGS in a .mks sidecar",
+            notes="Blu-ray bitmaps in a Matroska subtitle file. Extracted to a raw "
+                  "PGS stream before it can be handed over.",
+            subs=(Sub(codec="pgssub", lang="eng", title="English (PGS)",
+                      external=True, mks=True),),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="s-mks-vobsub", title="VobSub in a .mks sidecar",
+            notes="DVD bitmaps in a Matroska subtitle file — the form ffmpeg "
+                  "extracts VobSub to, because it cannot write an .idx/.sub pair. "
+                  "From 12.0 a profile naming dvdsub in the mks container is served "
+                  "as a file; older servers can only burn it in.",
+            subs=(Sub(codec="dvdsub", lang="eng", title="English (bitmap)",
+                      external=True, mks=True),),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="s-mks-multi", title="Three streams in one .mks sidecar",
+            notes="One <name>.mks holding SubRip, ASS and PGS in three languages. "
+                  "Jellyfin turns one external file into three external streams, "
+                  "each with the language from inside the file, so a client mapping "
+                  "external streams one-per-file gets the indices wrong.",
+            subs=(
+                Sub(codec="subrip", lang="eng", title="English", external=True,
+                    mks=True),
+                Sub(codec="ass", lang="fra", title="Français", external=True,
+                    mks=True),
+                Sub(codec="pgssub", lang="deu", title="Deutsch (PGS)",
+                    external=True, mks=True),
+            ),
+            tier="standard", **common,
+        ),
     ]
     return out
 
@@ -657,6 +732,37 @@ def _structure() -> list[Recipe]:
                 )
             ),
             **common,
+        ),
+        # External audio. The server never direct-plays a selected external
+        # track (`TranscodeReason.AudioIsExternal`) and serves no raw URL for
+        # one, so a client either transcodes or fetches the sidecar itself.
+        Recipe(
+            key="x-external-audio", title="Two embedded, two external audio",
+            duration=30,
+            notes="Two muxed tracks (English, default; Français) and two .mka "
+                  "sidecars (Deutsch, 日本語), each its own pitch. The external ones "
+                  "come after the embedded ones in the server's numbering but are "
+                  "not in the file the player opens, so a client that counts them "
+                  "as file tracks selects the wrong one or none.",
+            audios=(
+                Audio(lang="eng", title="English", default=True, tone=440),
+                Audio(lang="fra", title="Français", tone=523),
+                Audio(lang="deu", title="Deutsch", tone=587, external=True),
+                Audio(lang="jpn", title="日本語", tone=659, external=True),
+            ),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="x-external-audio-default", title="External audio flagged default",
+            notes="One muxed English track and a Español .mka sidecar flagged "
+                  "default in its filename, so the server picks the external track "
+                  "on its own — and with it a transcode, before anyone asked.",
+            audios=(
+                Audio(lang="eng", title="English", tone=440),
+                Audio(lang="spa", title="Español", tone=698, external=True,
+                      default=True),
+            ),
+            tier="standard", **common,
         ),
         Recipe(
             key="x-no-audio", title="Video with no audio track", duration=20,

@@ -88,10 +88,13 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
     elif video:
         issues.append(f"{rec.key}: has a video stream but should not")
 
-    if len(audio) != len(rec.audios):
+    from .generate import embedded_audios, sidecar_expectations
+
+    muxed = embedded_audios(rec)
+    if len(audio) != len(muxed):
         issues.append(f"{rec.key}: {len(audio)} audio tracks, "
-                      f"expected {len(rec.audios)}")
-    for i, want in enumerate(rec.audios):
+                      f"expected {len(muxed)}")
+    for i, want in enumerate(muxed):
         if i >= len(audio):
             break
         got = audio[i]
@@ -110,6 +113,18 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
     if rec.chapters and len(data.get("chapters", [])) != rec.chapters:
         issues.append(f"{rec.key}: {len(data.get('chapters', []))} chapters, "
                       f"expected {rec.chapters}")
+
+    for side, kind, want_codecs in sidecar_expectations(rec, path):
+        name = os.path.basename(side)
+        if not os.path.exists(side):
+            issues.append(f"{rec.key}: sidecar {name} missing")
+            continue
+        got = [s.get("codec_name")
+               for s in ff.probe(side, cfg.ffprobe).get("streams", [])
+               if s.get("codec_type") == kind]
+        if tuple(got) != want_codecs:
+            issues.append(f"{rec.key}: sidecar {name} has {got}, "
+                          f"expected {list(want_codecs)}")
 
     return issues
 

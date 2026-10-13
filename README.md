@@ -118,8 +118,10 @@ Opus 2.0/5.1 · Vorbis · MP3 · MP2 · ALAC · PCM 16/24-bit · mono
 **Containers** MKV · MP4 · MOV · TS · M2TS · WebM · AVI · FLV · Ogg · ASF · 3GP
 
 **Subtitles** SRT, ASS and WebVTT embedded and as sidecars · ASS with styling,
-positioning, karaoke and an attached font · MP4 timed text · **VobSub and DVB
-bitmap subtitles** · forced and default flags · nine scripts including two
+positioning, karaoke and an attached font · MP4 timed text · **PGS, VobSub
+and DVB bitmap subtitles**, PGS and VobSub also as sidecars · `.mks` subtitle
+sidecars, one holding three streams · external `.mka` audio tracks, one flagged
+default · forced and default flags · nine scripts including two
 right-to-left · and, from Tears of Steel, twenty-four real community
 translations including Hebrew, Persian, Japanese and Greek — **four of which
 are malformed upstream** and are kept deliberately, because a sidecar the
@@ -1103,6 +1105,22 @@ So `vobsub.py` writes the format directly: ffmpeg's drawtext rasterises the
 text to a PGM, and that is run-length encoded into DVD sub-picture units and
 wrapped in an MPEG-2 program stream. Once a VobSub exists it *is* a bitmap
 source, so DVB and XSUB are reachable from it by ordinary transcoding.
+
+PGS, the Blu-ray format, is the same story — ffmpeg muxes it but cannot encode
+it — so `pgs.py` writes `.sup` from the same raster, one display set per cue
+plus an empty one that clears it. Muxing that into MKV or a `.mks` is an
+ordinary stream copy.
+
+Every `.sup` begins with an empty composition at time zero. Without it, ffmpeg
+rebases the file by its first cue when muxing it into MKV or `.mks` (every
+input is shifted to start at zero unless `-copyts`), and every cue lands that
+much early.
+
+**A cue in a `.sup` *sidecar* is not drawn if playback starts in the middle of
+it** — mpv shows nothing until the next cue. That is mpv, not the fixture: the
+same happens with a real Blu-ray track extracted to `.sup`. The same cues
+embedded in MKV or wrapped in `.mks` are drawn. Seek to before a cue, or play
+through, when checking a `.sup` by eye.
 
 ## Reproducibility
 

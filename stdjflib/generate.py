@@ -21,7 +21,7 @@ import os
 import shutil
 import tempfile
 
-from . import ff, subs, vobsub
+from . import ff, pgs, subs, vobsub
 from .recipes import Recipe, Sub
 
 # Distinct pitch per channel, in the order ffmpeg lays each layout out.
@@ -212,6 +212,8 @@ def describe(rec: Recipe) -> str:
         tag = f"A{i}: {a.encoder} {chans} {a.lang}"
         if a.title:
             tag += f" ({a.title})"
+        if a.external:
+            tag += " (external)"
         if a.default:
             tag += " [default]"
         if names:
@@ -287,7 +289,61 @@ def sidecar_name(base: str, s: Sub, ext: str) -> str:
     return ".".join(parts) + "." + ext
 
 
-BITMAP_SUBS = {"dvdsub", "dvbsub", "xsub"}
+BITMAP_SUBS = {"dvdsub", "dvbsub", "xsub", "pgssub"}
+
+#: Recipe codec -> the codec_name ffprobe reports, for the sidecars `verify`
+#: re-probes.
+PROBED_SUB_CODEC = {"pgssub": "hdmv_pgs_subtitle", "dvdsub": "dvd_subtitle"}
+
+
+def embedded_audios(rec: Recipe) -> tuple:
+    """The audio tracks muxed into the file itself, in order."""
+    return tuple(a for a in rec.audios if not a.external)
+
+
+def _mks_name(base: str, tracks: list[Sub]) -> str:
+    """One stream is named like any sidecar; several share `<base>.mks`.
+
+    The bare name is what lets several languages live in one file: Jellyfin
+    reads flags off the filename only when the file holds a single stream
+    (MediaInfoResolver.GetExternalStreamsAsync), and otherwise takes each
+    stream's language from inside it.
+    """
+    if len(tracks) == 1:
+        return sidecar_name(base, tracks[0], "mks")
+    return base + ".mks"
+
+
+def audio_sidecar_name(base: str, a) -> str:
+    parts = [base, a.lang]
+    if a.default:
+        parts.append("default")
+    return ".".join(parts) + ".mka"
+
+
+def sidecar_expectations(rec: Recipe, out_path: str
+                         ) -> list[tuple[str, str, tuple[str, ...]]]:
+    """``(path, codec_type, codec names in order)`` for each sidecar `verify`
+    re-probes: the .sup, .mks and .mka ones. The older text and .idx/.sub
+    sidecars are not in this list and are not re-probed."""
+    from .verify import codec_of
+
+    outdir = os.path.dirname(out_path)
+    base = os.path.splitext(os.path.basename(out_path))[0]
+    out = []
+    for s in rec.subs:
+        if s.external and not s.mks and s.codec == "pgssub":
+            out.append((os.path.join(outdir, sidecar_name(base, s, "sup")),
+                        "subtitle", (PROBED_SUB_CODEC["pgssub"],)))
+    mks = [s for s in rec.subs if s.external and s.mks]
+    if mks:
+        out.append((os.path.join(outdir, _mks_name(base, mks)), "subtitle",
+                    tuple(PROBED_SUB_CODEC.get(s.codec, s.codec) for s in mks)))
+    for a in rec.audios:
+        if a.external:
+            out.append((os.path.join(outdir, audio_sidecar_name(base, a)),
+                        "audio", (codec_of(a.encoder),)))
+    return out
 
 
 def _write_subs(rec: Recipe, workdir: str, base: str, outdir: str, cfg
@@ -300,6 +356,7 @@ def _write_subs(rec: Recipe, workdir: str, base: str, outdir: str, cfg
     """
     embedded: list[tuple[Sub, str]] = []
     sidecars: list[str] = []
+    mks: list[tuple[Sub, str]] = []
     for i, s in enumerate(rec.subs):
         label = s.title or s.lang
 
@@ -310,27 +367,47 @@ def _write_subs(rec: Recipe, workdir: str, base: str, outdir: str, cfg
                              forced=s.forced)
             width = rec.video.width if rec.video else 1280
             height = rec.video.height if rec.video else 720
-            target = (os.path.join(outdir, f"{base}.{s.lang}")
-                      if s.external else os.path.join(workdir, f"sub{i}"))
             # The track is in one known language, so ask for a font that
             # covers that script rather than hoping the general one does.
             from .config import font_for_lang
 
             font = font_for_lang(s.lang) or cfg.font_file
+            native = s.external and not s.mks
+            if s.codec == "pgssub":
+                path = (os.path.join(outdir, sidecar_name(base, s, "sup"))
+                        if native else os.path.join(workdir, f"sub{i}.sup"))
+                pgs.write(cues, path, width, height, font, ffmpeg=cfg.ffmpeg,
+                          fontsize=max(20, height // 26))
+                if native:
+                    sidecars.append(path)
+                elif s.mks:
+                    mks.append((s, path))
+                else:
+                    embedded.append((s, path))
+                continue
+            target = (os.path.join(outdir, f"{base}.{s.lang}")
+                      if native else os.path.join(workdir, f"sub{i}"))
             idx, sub_file = vobsub.write(
                 cues, target, width, height, font,
                 lang=s.lang[:2], ffmpeg=cfg.ffmpeg,
                 fontsize=max(20, height // 26),
             )
-            if s.external:
+            if native:
                 sidecars += [idx, sub_file]
+            elif s.mks:
+                mks.append((s, idx))
             else:
                 embedded.append((s, idx))
             continue
 
         text, ext = subs.render(s.codec, rec.duration, s.script, s.lang, label,
                                 forced=s.forced)
-        if s.external:
+        if s.mks:
+            path = os.path.join(workdir, f"sub{i}.{ext}")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            mks.append((s, path))
+        elif s.external:
             path = os.path.join(outdir, sidecar_name(base, s, ext))
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
@@ -340,7 +417,76 @@ def _write_subs(rec: Recipe, workdir: str, base: str, outdir: str, cfg
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
             embedded.append((s, path))
+    if mks:
+        path = os.path.join(outdir, _mks_name(base, [s for s, _ in mks]))
+        if not cfg.dry_run:
+            ff.run([cfg.ffmpeg] + mks_command(mks, path), verbose=cfg.verbose)
+        sidecars.append(path)
     return embedded, sidecars
+
+
+def _sub_codec_args(n: int, s: Sub) -> list[str]:
+    """Codec, language, title and disposition for output subtitle stream `n`."""
+    # A bitmap source already *is* its codec, so copy rather than
+    # re-encode; a round trip through the encoder gains nothing, and PGS
+    # has no encoder to round-trip through.
+    codec = "copy" if s.codec in ("dvdsub", "pgssub") else s.codec
+    args = [f"-c:s:{n}", codec, f"-metadata:s:s:{n}", f"language={s.lang}"]
+    if s.title:
+        args += [f"-metadata:s:s:{n}", f"title={s.title}"]
+    flags = []
+    if s.default:
+        flags.append("default")
+    if s.forced:
+        flags.append("forced")
+    args += [f"-disposition:s:{n}", "+".join(flags) if flags else "0"]
+    return args
+
+
+def mks_command(tracks: list[tuple[Sub, str]], out_path: str) -> list[str]:
+    """ffmpeg arguments muxing subtitle sources into one Matroska subtitle file.
+
+    `-f matroska` because `.mks` is not an extension ffmpeg maps to a muxer.
+    """
+    argv = ["-hide_banner", "-nostdin", "-y"]
+    for _s, path in tracks:
+        argv += ["-i", path]
+    for n in range(len(tracks)):
+        argv += ["-map", f"{n}:s"]
+    for n, (s, _path) in enumerate(tracks):
+        argv += _sub_codec_args(n, s)
+    return argv + ["-f", "matroska", out_path]
+
+
+def audio_sidecar_command(rec: Recipe, a, out_path: str) -> list[str]:
+    """ffmpeg arguments for one external audio track, as a lone `.mka`."""
+    spec, _layout = _audio_source(a, rec.duration)
+    argv = ["-hide_banner", "-nostdin", "-y", "-f", "lavfi", "-i", spec,
+            "-c:a", a.encoder, "-ac", str(a.channels), "-ar", str(a.rate)]
+    if a.bitrate:
+        argv += ["-b:a", a.bitrate]
+    elif a.encoder in ("aac", "ac3", "eac3", "libopus", "libvorbis",
+                       "libmp3lame", "mp2", "wmav2"):
+        argv += ["-b:a", _default_audio_bitrate(a)]
+    argv += ["-metadata:s:a:0", f"language={a.lang}"]
+    if a.title:
+        argv += ["-metadata:s:a:0", f"title={a.title}"]
+    if a.encoder in EXPERIMENTAL:
+        argv += ["-strict", "-2"]
+    return argv + ["-t", str(rec.duration), "-f", "matroska", out_path]
+
+
+def _write_audio_sidecars(rec: Recipe, base: str, outdir: str, cfg) -> list[str]:
+    out = []
+    for a in rec.audios:
+        if not a.external:
+            continue
+        path = os.path.join(outdir, audio_sidecar_name(base, a))
+        if not cfg.dry_run:
+            ff.run([cfg.ffmpeg] + audio_sidecar_command(rec, a, path),
+                   verbose=cfg.verbose)
+        out.append(path)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -385,7 +531,7 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
 
     # --- audio inputs ---
     audio_idx = []
-    for a in rec.audios:
+    for a in embedded_audios(rec):
         spec, _layout = _audio_source(a, rec.duration)
         argv += ["-f", "lavfi", "-i", spec]
         audio_idx.append(idx)
@@ -454,7 +600,7 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
             codec_args += ["-g", str(max(12, int(_fps_float(v.fps) * 2)))]
 
     # --- audio codecs ---
-    for n, a in enumerate(rec.audios):
+    for n, a in enumerate(embedded_audios(rec)):
         codec_args += [f"-c:a:{n}", a.encoder, f"-ac:a:{n}", str(a.channels),
                        f"-ar:a:{n}", str(a.rate)]
         if a.bitrate:
@@ -469,25 +615,11 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
 
     # --- subtitle codecs ---
     for n, (s, _path) in enumerate(getattr(rec, "_embedded", [])):
-        if s.codec == "dvdsub":
-            # The source already *is* dvd_subtitle, so copy rather than
-            # re-encode; a round trip through the encoder gains nothing.
-            codec_args += [f"-c:s:{n}", "copy"]
-        else:
-            codec_args += [f"-c:s:{n}", s.codec]
-        codec_args += [f"-metadata:s:s:{n}", f"language={s.lang}"]
-        if s.title:
-            codec_args += [f"-metadata:s:s:{n}", f"title={s.title}"]
-        flags = []
-        if s.default:
-            flags.append("default")
-        if s.forced:
-            flags.append("forced")
-        codec_args += [f"-disposition:s:{n}", "+".join(flags) if flags else "0"]
+        codec_args += _sub_codec_args(n, s)
 
     argv += codec_args
 
-    if any(a.encoder in EXPERIMENTAL for a in rec.audios):
+    if any(a.encoder in EXPERIMENTAL for a in embedded_audios(rec)):
         argv += ["-strict", "-2"]
 
     muxer = muxer_for(rec.container)
@@ -568,6 +700,8 @@ def build(rec: Recipe, out_path: str, cfg, *, allow_hw: bool = False) -> Result:
         embedded, sidecars = _write_subs(rec, workdir, base,
                                          outdir if not cfg.dry_run else workdir,
                                          cfg)
+        sidecars += _write_audio_sidecars(
+            rec, base, outdir if not cfg.dry_run else workdir, cfg)
         # build_command reads the written paths off the recipe; a frozen
         # dataclass will not take an attribute, so pass it through object.
         object.__setattr__(rec, "_embedded", embedded)

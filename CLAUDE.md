@@ -12,8 +12,8 @@ about working on the code.
 Python standard library plus `ffmpeg`. Nothing else. This is a test tool; a
 dependency that can rugpull is worse than a few hundred lines of code. Two
 things that look like they need a package do not: image work goes through
-ffmpeg (`artwork.py`), and the VobSub encoder is written by hand
-(`vobsub.py`).
+ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
+(`vobsub.py`, `pgs.py`).
 
 Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
@@ -38,6 +38,7 @@ filter or muxer problem.
 | `stdjflib/recipes.py` | the declarative codec/container matrix — **add coverage here** |
 | `stdjflib/generate.py` | Recipe → ffmpeg invocation → file |
 | `stdjflib/vobsub.py` | the hand-written VobSub (.idx/.sub) encoder |
+| `stdjflib/pgs.py` | the hand-written PGS (.sup) encoder, on `vobsub`'s raster |
 | `stdjflib/subs.py` | subtitle sample text and the SRT/ASS/VTT writers |
 | `stdjflib/books.py` | the hand-written EPUB, PDF, CBZ/CBT and comic-metadata writers, and the derived filler text the long ones are filled with |
 | `stdjflib/boxsets.py` | `collection.xml`, and the Emby-dialect parser it is written against |
