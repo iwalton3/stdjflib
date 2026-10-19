@@ -171,8 +171,10 @@ NAMING_CASES = [
      "single playable item; a client that lists them separately plays a third "
      "of the film and stops."),
     ("with-extras", "Movie With Extras", "extras",
-     "A film with trailers, deleted scenes, interviews and a behind-the-scenes "
-     "reel in the folder layout Jellyfin recognises. Extras must not appear as "
+     "A film with trailers and one extra of every kind Jellyfin lists as a "
+     "Special Feature, in both spellings it recognises: a named sub-folder "
+     "per kind, and a type suffix on the file name. Eleven Special Features "
+     "(one Unknown, from extras/) and two trailers. Extras must not appear as "
      "films in their own right."),
     ("bracket-id", "Movie With Provider Id", "flat",
      "The filename carries a provider id in brackets. It is deliberately a "
@@ -655,13 +657,26 @@ def build_movies(root: str, cfg) -> list[dict]:
             # the named sub-folders.
             _emit(_clip(rec, key=f"{rec.key}-tr", duration=6),
                   os.path.join(folder, f"{safe} ({year})-trailer.mkv"), cfg)
+            # One folder per extra type (NamingOptions.cs), plus `extras/`,
+            # which is Unknown -- the type web draws no caption for.
             for sub, label in (("extras", "An Extra"),
                                ("behind the scenes", "The Making Of"),
                                ("deleted scenes", "A Deleted Scene"),
                                ("interviews", "An Interview"),
+                               ("featurettes", "A Featurette"),
+                               ("shorts", "A Short"),
+                               ("clips", "A Clip"),
+                               ("scenes", "A Scene"),
                                ("trailers", "Another Trailer")):
                 _emit(_clip(rec, key=f"{rec.key}-{sub}", duration=6),
                       os.path.join(folder, sub, f"{label}.mkv"), cfg)
+            # The suffix spelling, beside the film. Not named after the film:
+            # 12.x renames an owner-named extra to its localized type.
+            for name, suffix in (("Production Notes", "featurette"),
+                                 ("Cast Chat", "interview"),
+                                 ("Alternate Ending", "deleted")):
+                _emit(_clip(rec, key=f"{rec.key}-{suffix}", duration=6),
+                      os.path.join(folder, f"{name}-{suffix}.mkv"), cfg)
             if not cfg.dry_run:
                 nfo.movie(os.path.join(folder, "movie.nfo"), key=rec.key,
                           title=title, plot=plot, year=year, runtime_minutes=1,
@@ -1270,6 +1285,16 @@ def build_shows(root: str, cfg) -> list[dict]:
                 # `Season 02/poster.jpg`, which is where people put it. A
                 # client that only handles one shows half the posters.
                 season_art.append((season_no, sdir, season_no == 1))
+                if key == "standard-show" and season_no == 1:
+                    # A season owns the extras in its own folder (10.11's
+                    # `RefreshedOwnedItems` on any parented folder), so this
+                    # is a Special Feature of Season 1 and not an episode.
+                    tasks.append(lambda _r=rec, _d=sdir: [] if _emit(
+                        _clip(_r, key="standard-show-s1-featurette",
+                              duration=6),
+                        os.path.join(_d, "featurettes",
+                                     "Season One Featurette.mkv"), cfg)
+                        else [])
                 for ep_no in range(1, count + 1):
                     et = EPISODE_TITLES[(ep_no - 1) % len(EPISODE_TITLES)]
                     episode(season_no, ep_no,
