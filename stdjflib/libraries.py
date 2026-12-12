@@ -271,6 +271,53 @@ NAMING_CASES = [
      "would outweigh the rest of the tier."),
 ]
 
+# Markdown in a plot. The server stores the field as it is written, and
+# jellyfin-web renders it as markdown, so what a client draws for it is the
+# client's own choice and worth a fixture. Added after the plot above, so the
+# item still says what it is for, and on items no size or layout test leans
+# on: an overview this long moves everything below it on a detail page. Every
+# line is written for this library.
+MARKDOWN_PLOTS = {
+    "loose-file":
+        "# A Heading\n"
+        "Opening words, **bold** and *italic*,<br>then a line of their own.\n"
+        "\n"
+        "## What Is In It\n"
+        "- a first bullet\n"
+        "- a second, with `code_in_it`\n"
+        "\n"
+        "1. one\n"
+        "2. two\n"
+        "\n"
+        "> Somebody is quoted here.\n"
+        "\n"
+        "The last line of the loose overview.",
+    "bracket-id":
+        " ".join("Sentence %d of one long paragraph, which has no break in "
+                 "it anywhere." % n for n in range(1, 41)),
+    "unicode-title":
+        "**灯台守**は、まだ出航していない船の*帳簿*を見つける。\n"
+        "\n"
+        "- **שומר** המגדלור\n"
+        "- حارس *المنارة*",
+    "very-long-title":
+        "The code is ___.\n"
+        "\n"
+        "Critics gave it ***** and file_name_v2 of "
+        "[the book](https://example.org/book_(novel)), "
+        "see [note](the appendix below).\n"
+        "\n"
+        "This line was hard-wrapped by whatever\n"
+        "tool exported it.",
+}
+
+
+def with_markdown(key: str, plot: str) -> str:
+    """`plot`, and the markdown that item carries after it, if any."""
+    extra = MARKDOWN_PLOTS.get(key)
+    return plot + "\n\n" + extra if extra else plot
+
+
 # Where the `.strm` fixtures point. Every playable one names a *catalogue*
 # source rather than an address of its own, so a stream file cannot end up
 # referencing something the licence gate has never had an opinion about — and
@@ -481,6 +528,8 @@ def build_movies(root: str, cfg) -> list[dict]:
         year = YEAR
         safe = title.replace("/", "-").replace(":", " -")
         rec = _short(title, f"movie-{key}", notes=plot)
+        # After the recipe: the clip is the same file with or without it.
+        plot = with_markdown(key, plot)
 
         if shape == "flat":
             name = f"{safe} ({year})"
