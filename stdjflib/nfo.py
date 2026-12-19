@@ -29,6 +29,24 @@ keeping:
 case for it, so Jellyfin round-trips it without ever using it. It stays,
 because it costs a line and it is what the server's own saver would produce.
 
+Images named *inside* an NFO — `<thumb aspect="...">`, `<fanart><thumb>`
+and an actor's `<thumb>` — are written only for the fixtures that are about
+them (`libraries.NFO_IMAGE_FIXTURES` and the Standard Show's cast), never as a
+default: every other item's artwork is a file beside it, and an NFO naming
+images too would put two sources in competition everywhere. Three rules from
+`BaseNfoParser.FetchThumbNode` decide the spelling:
+
+- the value must be an **absolute** URI — a relative path is logged as an
+  error and dropped, so the trick that keeps `collection.xml` portable does
+  not work here;
+- an `aspect` containing `.` (`season.poster`) is skipped outright;
+- only the first image of each type is kept, and inside `<fanart>` only the
+  first `<thumb>` is ever read at all.
+
+Every URL here is on the local origin (`origin.py`), under the same base URL
+as the `.strm` fixtures, because an `http` URL is the one absolute spelling
+that does not hard-code where the server sees the library.
+
 Collections are **not** here. A `collection.xml` is read by a different parser
 in a different dialect — `BoxSetXmlParser`, rooted at `<Item>`, where the name
 comes from `<LocalTitle>` — so it lives in `boxsets.py`. This module wrote one
@@ -148,7 +166,8 @@ def _write(root: ET.Element, path: str) -> str:
 def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
             rating: float, runtime_minutes: int, tags: list[str],
             sort_title: str | None = None, mpaa: str | None = None,
-            people: bool = True) -> None:
+            people: bool = True, actor_thumbs: list[str] | None = None,
+            images: list[tuple[str, str]] | None = None) -> None:
     _text(root, "title", title)
     _text(root, "originaltitle", title)
     if sort_title:
@@ -203,6 +222,14 @@ def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
             _text(actor, "role", ["Lead", "Supporting", "Voice"][i])
             _text(actor, "type", "Actor")
             _text(actor, "order", i)
+            if actor_thumbs and i < len(actor_thumbs):
+                # `GetPersonFromXmlNode` reads it into `PersonInfo.ImageUrl`,
+                # and `LibraryManager.SavePeopleMetadataAsync` stores it on
+                # the Person verbatim — not downloaded at scan time, but on
+                # the first request for that image.
+                _text(actor, "thumb", actor_thumbs[i])
+
+    _images(root, images)
 
     # A stable synthetic id under a namespace no real provider uses, so nothing
     # tries to resolve it against a live service.
@@ -216,14 +243,36 @@ def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
     _text(root, "dateadded", "2020-01-01 00:00:00")
 
 
+def _images(root: ET.Element, images: list[tuple[str, str]] | None) -> None:
+    """`(aspect, url)` pairs as `<thumb>`, with "fanart" gathered into one
+    `<fanart>` element — which is the spelling Kodi writes and the one
+    `BaseNfoParser`'s `fanart` case reads.
+
+    Order is kept exactly, because order is what the parser acts on: the
+    first image of each type wins, and inside `<fanart>` only the first
+    `<thumb>` is read at all.
+    """
+    if not images:
+        return
+    fanart = None
+    for aspect, url in images:
+        if aspect == "fanart":
+            if fanart is None:
+                fanart = ET.SubElement(root, "fanart")
+            ET.SubElement(fanart, "thumb").text = url
+        else:
+            ET.SubElement(root, "thumb", {"aspect": aspect}).text = url
+
+
 def movie(path: str, *, key: str, title: str, plot: str, year: int,
           runtime_minutes: int, rating: float = 7.0, tags: list[str] | None = None,
           collection: str | None = None, sort_title: str | None = None,
-          mpaa: str | None = None) -> str:
+          mpaa: str | None = None,
+          images: list[tuple[str, str]] | None = None) -> str:
     root = ET.Element("movie")
     _common(root, key=key, title=title, plot=plot, year=year, rating=rating,
             runtime_minutes=runtime_minutes, tags=tags or [],
-            sort_title=sort_title, mpaa=mpaa)
+            sort_title=sort_title, mpaa=mpaa, images=images)
     if collection:
         node = ET.SubElement(root, "set")
         _text(node, "name", collection)
@@ -233,7 +282,8 @@ def movie(path: str, *, key: str, title: str, plot: str, year: int,
 def tvshow(path: str, *, key: str, title: str, plot: str, year: int,
            rating: float = 7.5, tags: list[str] | None = None,
            status: str = "Ended", end_year: int | None = None,
-           display_order: str | None = None) -> str:
+           display_order: str | None = None,
+           actor_thumbs: list[str] | None = None) -> str:
     """A series.
 
     `display_order` is the one field here that changes what the *server* does
@@ -244,7 +294,7 @@ def tvshow(path: str, *, key: str, title: str, plot: str, year: int,
     """
     root = ET.Element("tvshow")
     _common(root, key=key, title=title, plot=plot, year=year, rating=rating,
-            runtime_minutes=22, tags=tags or [])
+            runtime_minutes=22, tags=tags or [], actor_thumbs=actor_thumbs)
     _text(root, "status", status)
     # A series that says it ended and never says when leaves the series page
     # half-populated, which is a state worth being able to see on purpose.
