@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (556 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -1144,12 +1144,49 @@ the language is known.
 **`-attach` must come after every `-i`.** Put an input after it and ffmpeg
 fails with "Error opening input files: Invalid argument", blaming the input.
 
-**Encoder channel limits are not discoverable from the encoder list.** ffmpeg's
-`eac3` and `truehd` encoders both refuse 7.1 — they report "Specified channel
-layout '7.1' is not supported" and then fail the conversion with a generic -22
-several lines later. `MAX_CHANNELS` in `generate.py` catches this at recipe
-level with a message that names the actual problem; `test_recipes.py` checks
-every recipe against it.
+**Encoder channel limits are not discoverable from the encoder list, and an
+accepted layout is not a written one.** ffmpeg's `eac3` and `truehd` encoders
+both refuse 7.1 — they report "Specified channel layout '7.1' is not
+supported" and then fail the conversion with a generic -22 several lines
+later. Worse, several encoders *accept* a layout their bitstream cannot
+express and silently write the nearest one: AC-3 and E-AC-3 turn 5.1 into
+5.1(side), AAC turns 5.1(side) into 5.1 and 6.0 into hexagonal — and
+jellyfin-ffmpeg 7.1.1's AAC encoder writes hexagonal, 6.1(back), 7.0 and
+7.1(wide) so that every ffprobe calls them "unknown", where 9.1's round-trips
+them. A layout fixture has to mean the same thing whichever ffmpeg built it,
+so those live in FLAC. So a track
+names its **layout** (`Audio.layout`, ffmpeg's spelling) and derives its
+channel count, and `recipes.ENCODER_LAYOUTS` lists, per encoder, only the
+layouts that were *measured* to read back as themselves.
+`generate.channel_limit` refuses anything else — and a sample rate outside
+`ENCODER_RATES` or a sample format outside `ENCODER_SAMPLE_FMTS` — with a
+message that names the problem; `test_recipes.py` checks every recipe against
+it. A bare `channels=N` still works and resolves to what that encoder writes
+for `-ac N`, which is why every 5.1 AC-3, DTS and TrueHD file here is
+5.1(side). `docs/COVERAGE_GAPS.md` §28 has the full table.
+
+**`-ch_layout`, never `-ac`.** `-ac 6` means ffmpeg's *default* six-channel
+layout, so a 5.1(side), 6.0 or hexagonal source is quietly remixed to 5.1 on
+the way to the encoder. The source is generated in the track's own layout and
+the output asks for it by name.
+
+**An Opus file always probes at 48 kHz.** libopus accepts 8-24 kHz input and
+the stream still decodes, and is reported, at 48000 — so `ENCODER_RATES`
+lists only 48000 for it, because a recipe asking for less would claim a rate
+nothing can see.
+
+**FLAC and ALAC from a float source are 24-bit, not 16 and not 32.** The
+encoder picks its 32-bit sample format and writes 24 bits into it; 16 needs
+`sample_fmt="s16"`, 32 needs `-strict -2`. Jellyfin's `BitDepth` is
+`bits_per_sample`, falling back to `bits_per_raw_sample`, and
+`verify.probed_bit_depth` restates that — so `pcm_f32le` reports 32, the same
+as `pcm_s32le`.
+
+**Matroska drops a PCM track's layout.** ffprobe reports no `channel_layout`
+for PCM in `.mkv`, and none for WMA v2 in any container;
+`verify.layout_recorded` says where to expect one. Jellyfin also cuts every
+layout at its `(` (`ParseChannelLayout`), so 5.1 and 5.1(side) reach a client
+as the same "5.1" — read from source, not yet measured.
 
 **ffmpeg cannot encode text subtitles into bitmap ones.** This is why
 `vobsub.py` exists. Once a VobSub exists it is a bitmap source, so dvbsub and

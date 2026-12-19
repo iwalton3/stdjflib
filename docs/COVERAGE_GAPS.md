@@ -740,6 +740,166 @@ have been: **first writer into `temp` wins**, providers run before the
 backfill, so a provider value always beats a resolver value and a resolver
 value survives only where no provider spoke.
 
+# Audio streams
+
+Raised with the coverage plan of 2026-12. Before this, every audio track in
+the library was one of four channel counts (1, 2, 6, 8), one of two sample
+rates (44.1 and 48 kHz) and, where it had a bit depth at all, 16 or 24. A
+track was declared by **channel count**, and `-ac N` turned the count into
+ffmpeg's default layout for it — so the library could not express a layout
+that is not the default, and did not know that four of its own 5.1 files
+were not 5.1.
+
+Everything about the *server* below is **read from source, not yet
+measured** against a running Jellyfin; each section ends with what to
+measure. Everything about the *files* was measured with ffmpeg 9.1 and
+jellyfin-ffmpeg 7.1.1 and is
+re-checked by `verify` on every build.
+
+## 28. A channel count cannot name a layout — FIXED
+
+Six channels are 5.1, 5.1(side), 6.0 or hexagonal; seven are 6.1, 6.1(back)
+or 7.0; eight are 7.1, 7.1(wide) or 7.1(wide-side). A client that draws
+"5.1" from `Channels: 6`, or a server that downmixes by count, is wrong on
+every one but the first, and the library had none of the others.
+
+Two things in the server make the layout worth having as a fixture rather
+than a curiosity:
+
+* **`ParseChannelLayout` cuts at the first `(`.** `ProbeResultNormalizer`
+  stores `5.1(side)` as `5.1`, `quad(side)` as `quad`, `6.1(back)` as `6.1`
+  and `7.1(wide)` as `7.1`. So the back/side distinction never reaches a
+  client, and `MediaStream.DisplayTitle` — which prints the layout,
+  first letter upper-cased, or `"<n> ch"` when there is none — shows the
+  same "5.1" for both.
+* **The downmix filters are keyed on that stripped string.**
+  `DownMixAlgorithmsHelper.AlgorithmFilterStrings` maps (algorithm, layout)
+  to a `pan` filter that addresses channels *by index*. A `6.1(back)` (FL FR
+  FC LFE **BL BR BC**) looks up the `6.1` (FL FR FC LFE **BC SL SR**) filter,
+  so the RFC 7845 stereo downmix would mix the back-left in as the
+  back-centre and the back-centre in as the right surround; a `7.1(wide)`
+  looks up `7.1` and mixes its front-of-centre pair in as the sides. That
+  only happens with a non-default `DownMixStereoAlgorithm` — the default
+  leaves the downmix to ffmpeg, which knows the real layout — and it is a
+  prediction from source, not a measurement. `InferChannelLayout`, the
+  fallback for a stream with no layout, guesses 2.1 / 4.0 / 5.0 / 5.1 / 6.1
+  / 7.1 from the count alone.
+
+**And the encoders do not all write what they are given.** Measured by
+encoding each layout with `-ch_layout` and probing the result:
+
+| Encoder | Accepts and reads back as itself | Accepts, but writes something else | Refuses |
+|---|---|---|---|
+| `aac` | mono stereo 2.1 3.0 3.0(back) 4.0 quad 5.0 5.1 7.1 | quad(side)→quad, 5.0(side)→5.0, 5.1(side)→5.1, 6.0→hexagonal, 6.1→6.1(back), 7.1(wide-side)→7.1(wide); and see below | — |
+| `ac3`, `eac3` | mono stereo 2.1 3.0 3.0(back) 4.0 quad(side) 5.0(side) 5.1(side) | quad→quad(side), 5.0→5.0(side), **5.1→5.1(side)** | everything past six channels |
+| `truehd` | mono stereo 2.1 3.0 4.0 5.0(side) 5.1(side) | — | 5.1, 5.0, quad, 3.0(back), everything past six |
+| `dca` | mono stereo quad(side) 5.0(side) 5.1(side) | — | 2.1, 3.0, 4.0, quad, 5.0, 5.1, past six |
+| `alac` | mono stereo 3.0 4.0 5.0 5.1 6.1(back) 7.1(wide) | — | the rest, including 7.1 |
+| `libopus` | mono stereo 3.0 quad 5.0 5.1 6.1 7.1 | — | the rest (one layout per count, mapping family 1) |
+| `flac` | all twenty tried, including 6.0 and 7.1(wide-side) | — | — |
+| `mp2`, `libmp3lame`, `wmav2` | mono stereo | — | the rest |
+
+**The AAC row depends on which ffmpeg encoded the file.** ffmpeg 9.1's
+encoder also round-trips hexagonal, 6.1(back), 7.0 and 7.1(wide).
+jellyfin-ffmpeg 7.1.1's — the one the server ships, and the one this
+library has to be buildable with — writes those four, and every remapped
+layout in the middle column, so that **both** ffprobes report the layout as
+`unknown`; files from the 9.1 encoder probe correctly under either. So AAC is
+held to the layouts both agree on, and FLAC carries the rest. Every other
+row was the same on both.
+
+`libvorbis` (mono stereo 3.0 quad 5.0 5.1 6.1 7.1; 2.1 comes back 3.0, 4.0
+as quad) was measured on 7.1.1 only, Homebrew's 9.1 lacking it; `libfdk_aac`
+is in neither, and its row is restated from AAC and says so. Sample rates and
+bit depths below were identical on both. PCM takes any layout, and whether it survives is the container's
+business: in Matroska ffprobe reports **no layout at all** for PCM, and WMA
+v2 has none in any container.
+
+So the library was already wrong about itself: `a-ac3-51`, `a-eac3-51`,
+`a-dts-51` and `a-truehd-51` were built with `-ac 6` and are 5.1(side), and
+nothing checked.
+
+**What shipped.** `recipes.Audio` gained `layout`, named with ffmpeg's own
+spelling and checked against `recipes.LAYOUTS` (restated from
+`ffmpeg -layouts`); `channels` is derived from it. A track built from a
+count alone still works and resolves through `recipes.default_layout` to
+what that encoder would have written for `-ac N`, which is why
+`Audio(encoder="ac3", channels=6)` is now honestly 5.1(side). `MAX_CHANNELS`
+became `ENCODER_LAYOUTS`, the "reads back as itself" column above, and
+`generate.channel_limit` refuses anything outside it before ffmpeg runs.
+`generate` now passes `-ch_layout`, never `-ac`, generates the source in the
+track's own layout, and gives every channel its own note by walking the
+layout (the LFE gets a low A) — which reproduces the old per-count pitch
+tables exactly. `verify` compares ffprobe's `channel_layout`, expecting none
+where `verify.layout_recorded` says the container drops it.
+
+Twenty-two fixtures in `Test Media/Channel Layouts/`: 2.1, 3.0, quad
+against 4.0, 5.0 against 5.0(side), the **FLAC 5.1 / 5.1(side) pair** that
+differ in nothing but BL/BR against SL/SR and arrive as the same string,
+hexagonal and 6.0, 6.1 against 6.1(back), and 7.1(wide) in FLAC and ALAC.
+Every parenthetical layout has a twin it collides with once stripped;
+`test_audio_streams.py` holds that.
+
+**Measure:** `MediaStreams[].ChannelLayout`, `Channels` and `DisplayTitle`
+for every fixture in the folder; whether the 5.1 pair is indistinguishable
+through the API; and a stereo transcode of `FLAC 6.1(back)` and
+`FLAC 7.1(wide)` with `DownMixStereoAlgorithm` set to `Rfc7845`, listening
+for which tone lands where (each channel has its own pitch).
+
+## 29. Every file ran at 44.1 or 48 kHz — FIXED
+
+`StreamBuilder` turns a failed `AudioSampleRate` profile condition into
+`TranscodeReason.AudioSampleRateNotSupported`, and the library had no file
+on which that condition could fail in either direction: nothing low enough
+for a client that cannot play under 44.1, nothing high enough for one capped
+at 48.
+
+One encoder needs its own rule. **libopus accepts 8, 12, 16 and 24 kHz, and
+the result probes as 48000 every time** — an Opus stream always decodes at
+48 kHz, and the input rate lives only in the header. A recipe asking for
+8 kHz Opus would be a file claiming a rate no reader can see, so
+`recipes.ENCODER_RATES` lists 48000 alone for it.
+
+**What shipped.** `ENCODER_RATES` for every encoder that restricts its rate
+(`ffmpeg -h encoder=`), checked by `channel_limit`; `verify` compares the
+probed `sample_rate`. Twelve fixtures in `Test Media/Sample Rates/`: AAC at
+8, 11.025, 16 and 22.05 kHz, MP3 at 22.05, MP2 and AC-3 at 32, FLAC at
+88.2, 96 and 192, and 24-bit PCM at 96 and 192. 192 kHz is `standard` only;
+`minimal` carries 22.05 and 96.
+
+**Measure:** `MediaStreams[].SampleRate`, and the transcode reasons under a
+device profile capped at 48 kHz (expect `AudioSampleRateNotSupported` on
+88.2, 96 and 192) and one that requires 44.1 or more (expect it on the four
+low AAC rates and MP3 at 22.05).
+
+## 30. Bit depth was 16 or 24, and never what it looked like — FIXED
+
+Jellyfin's `BitDepth` is ffprobe's `bits_per_sample`, falling back to
+`bits_per_raw_sample` — so it is the depth the codec reports, not the
+sample format. The two disagree exactly where a client is likely to guess:
+
+* **FLAC and ALAC from a float source are 24-bit.** ffmpeg picks the
+  encoder's 32-bit sample format (`s32` / `s32p`) and writes 24 bits into
+  it. A 32-bit FLAC needs `-strict -2`; a 16-bit one needs `-sample_fmt s16`.
+  So `a-flac-stereo` and `a-alac` were 24-bit all along, and the CD-depth
+  case did not exist.
+* **TrueHD always probes 24**, whatever sample format it was given.
+* **`pcm_f32le` is BitDepth 32** — the same number as `pcm_s32le`. Nothing
+  in `MediaStream` says float except the codec name.
+* Lossy codecs have no bit depth at all; `BitDepth` is null.
+
+**What shipped.** `Audio.sample_fmt`, passed as `-sample_fmt` and checked
+against `recipes.ENCODER_SAMPLE_FMTS`; `Audio.bit_depth`, the depth Jellyfin
+should report; and `verify.probed_bit_depth`, which restates the
+normaliser's two-field rule and is compared on every track — including
+"none" for lossy ones. Five fixtures in `Test Media/Bit Depths/`: 8-bit
+unsigned, 32-bit integer and 32-bit float PCM, and 16-bit FLAC and ALAC as
+the counterparts of the 24-bit ones already in `Audio Codecs/`.
+
+**Measure:** `MediaStreams[].BitDepth` for each, and the transcode reasons
+under a profile with an `AudioBitDepth` ≤ 24 condition (expect
+`AudioBitDepthNotSupported` on both 32-bit PCMs and nothing else).
+
 ---
 
 ## Working on these
