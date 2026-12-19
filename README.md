@@ -198,7 +198,11 @@ Backdrop · Banner at 5.4:1 · transparent Logo and clearart · Disc · season
 posters in both places the server looks for them, on every season including
 the ones with no folder of their own · a landscape and a backdrop on every
 season as well as a poster · sidecar naming beside loose files as well as
-folder naming · photos in a spread of aspect ratios
+folder naming · photos in a spread of aspect ratios · **several backdrops on
+one item**, under every spelling the server reads (`fanart-1`, `background`,
+`art`, `extrafanart/`, `backdrop1`) and one numbering gap it gives up at ·
+**images named inside an NFO** by URL, one fighting a sidecar file, and
+**person images** on a show's cast
 
 ## Artwork
 
@@ -225,6 +229,30 @@ zero is spelled `season-specials-poster.jpg`. `Season 01/poster.jpg` also
 resolves, so the Standard Show uses one spelling for season one and the other
 for season two — a client that handles only one shows half the posters.
 
+**Several backdrops.** The server reads more than one, under four stems and
+a folder, and returns them in its scan order: `fanart`, `fanart-1`…,
+`background`, `background-1`…, `art`, `art-1`…, everything in `extrafanart/`,
+then `backdrop`, `backdrop1`… (no hyphen on that one). Bare `art.jpg` is a
+**Backdrop**; `clearart.png` is Art. Each numbered run stops after three
+misses *in total*, not in a row, and never goes past 20. `Many Backdrops`,
+`Backdrop Spellings` and `Backdrop Numbering Gap` in `Movies/`, and the
+Standard Show's three, are stamped with their own file names so the order a
+client rotates them in can be read off the screen. Box, BoxRear, Menu and
+Screenshot have no filename the server reads at all, so nothing here claims
+to cover them.
+
+**Images named inside an NFO.** `<thumb aspect="…">`, `<fanart><thumb>` and an
+actor's `<thumb>` must be absolute — the parser drops a relative path — so
+these point at the [local origin](#the-local-origin-for-tests-with-no-network)
+under the same `--stream-origin` base URL as the stream files. `NFO Images
+Only` has no artwork files at all; `NFO Versus Sidecar` has an NFO poster and
+a different `poster.jpg`, and the sidecar should win; the Standard Show's cast
+carry the library's only person images. Two consequences: the origin must be
+running when the server **first** scans them (`serve` starts it), and because
+the NFO sets `lockdata`, an item scanned without it keeps no image until
+`serve --fresh`. All of this was read from the server's source and is not yet
+measured; `docs/COVERAGE_GAPS.md` §14 and §15 say what to measure.
+
 Each image is drawn as the thing it stands for — a poster has a spine, a
 still has sprocket holes, a banner has an art block and a wordmark, disc art
 is round — and stamped with its own type and ratio. A client showing a banner
@@ -240,7 +268,10 @@ embedded inside FLAC and MP3 files is swapped with `-c:a copy`, so the audio
 stays bit-identical to everyone else's.
 
 `stdjflib verify` re-probes the artwork too, and compares each image's actual
-shape against the type its filename claims.
+shape against the type its filename claims. For the multiple-backdrop items it
+restates the server's backdrop scan over each folder and checks the order, and
+for the NFO images it re-reads each NFO the way the parser would and probes
+the files on the origin.
 
 ### Photographic artwork, for screenshots
 
@@ -349,6 +380,7 @@ HTTP server running on this machine instead:
 .stdjflib/origin/origin-movie.mkv     30s, h264 + aac, in Matroska
 .stdjflib/origin/origin-episode.mp4   30s, h264 + aac, in MP4
 .stdjflib/origin/origin-long.mp4      400s, 640x360 at 90k + mono aac — 7 MB
+.stdjflib/origin/nfo-*.jpg|png        the images NFOs name by URL (see Artwork)
 ```
 
 Five fixtures point at those three clips — a clip is a stream *target*, not an
@@ -1193,7 +1225,7 @@ be checked mechanically. A QA library is not worth a copyright argument.
 python3 -m unittest discover -s tests -t .
 ```
 
-331 tests, well under a second, needing no ffmpeg, server or container
+558 tests, well under a second, needing no ffmpeg, server or container
 runtime. They cover the matrix's internal consistency, the licence rules, NFO
 output and determinism, ffmpeg argument assembly, the Books library's naming
 and archive rules, and the VobSub encoder.

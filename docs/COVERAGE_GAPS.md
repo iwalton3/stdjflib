@@ -742,6 +742,181 @@ value survives only where no provider spoke.
 
 ---
 
+# Artwork
+
+Raised 2026-12-19 from the coverage plan (PR 2), against `../jellyfin` at
+`4ed6ac128a`. **Everything in this part was read from source and has not yet
+been measured against a running server.** Each section ends with what to
+measure; until that is done, treat the "should" in each fixture's plot as a
+prediction, and if a measurement disagrees, the measurement wins and goes into
+CLAUDE.md as an invariant.
+
+Two server files decide all of it:
+`MediaBrowser.LocalMetadata/Images/LocalImageProvider.cs` for images on disk,
+and `MediaBrowser.XbmcMetadata/Parsers/BaseNfoParser.cs` (`FetchThumbNode`,
+and the `thumb`, `fanart` and `actor` cases) for images named in an NFO.
+
+**Four image types are unreachable from disk, and nothing here pretends
+otherwise.** `ImageType` also has `Box`, `BoxRear`, `Menu` and `Screenshot`.
+`LocalImageProvider` has no filename for any of them, and
+`BaseNfoParser.GetImageType` maps every unknown `aspect` to Primary, so no
+file beside an item and no NFO entry can produce one. Only a remote provider
+or an API upload can. A fixture "covering" them would be a file the server
+reads as something else, so none is built.
+
+## 14. Every item had at most one backdrop — FIXED
+
+A client's backdrop rotation, its ordering, and its handling of a
+`BackdropImageTags` longer than one were untestable: the whole library
+carried one `backdrop.jpg` per item, and a client that only ever reads
+`BackdropImageTags[0]` looked identical to one that rotates.
+
+What the server reads, from `PopulateBackdrops`, in order — and this order is
+what `BackdropImageTags` comes back in, because `MergeImages` appends local
+backdrops as they are found:
+
+1. `<name>-fanart`, the item's own file name;
+2. `fanart`, then `fanart-1` .. `fanart-20`;
+3. `background`, then `background-1` .. `background-20`;
+4. `art`, then `art-1` .. `art-20`;
+5. every image in `extrafanart/` (in directory order, which is unspecified);
+6. `backdrop`, then `backdrop1` .. `backdrop20` — **no hyphen**.
+
+Each run is tried with the `<name>-` prefix and then, for an item in its own
+folder, without it. Three things in there are not what they look like:
+
+* **Bare `art` is a Backdrop.** `clearart` is ImageType.Art. They differ by
+  five letters and are different image types.
+* **The numbered spellings disagree about the hyphen.** `fanart-1`,
+  `background-1`, `art-1`, but `backdrop1`. `backdrop-1.jpg` is not read.
+* **The scan stops after three misses in total, not three in a row.** The
+  plan this work came from said "consecutive"; the code never resets
+  `unfound` on a hit. So `backdrop1, 3, 5, 7` loses `backdrop7`, though no two
+  numbers in it are ever missing consecutively. The bare name is not a number
+  and its absence costs nothing.
+
+One more, read and not acted on: for an item in its own folder, a file named
+`<name>-fanart` matches twice — once as `name + "-fanart"` unprefixed and once
+as `<name>-` + `fanart` — and `BaseItem.AddImages` de-duplicates against the
+item's *existing* images only, not within the new list. So on a first scan
+that file may register as two backdrops. Nothing here names a file that way
+inside its own folder, so it is noted rather than built.
+
+**What shipped.** Three movies and one series, in `libraries.py`:
+
+| Fixture | Files | Should come back as |
+| --- | --- | --- |
+| `Many Backdrops` | `backdrop`, `backdrop1`..`backdrop4` | all five, in that order |
+| `Backdrop Spellings` | `fanart-1`, `background`, `art`, `extrafanart/extra`, `backdrop1`, plus `clearart.png` | the five backdrops in that order — the scan's order, not the alphabet's — and `clearart.png` as Art |
+| `Backdrop Numbering Gap` | `backdrop1`, `3`, `5`, `7` | `backdrop1`, `3`, `5`; `backdrop7` is never found |
+| `The Standard Show` (series) | `backdrop`, `backdrop1`, `backdrop2` | all three |
+
+Every backdrop is stamped with its own file name and drawn in its own colour
+(`artwork.backdrop_set`, and `folder_images(..., backdrops=N)` for the
+ordinary spelling), so the order a client rotates them in, and any one it
+should never have shown, can be read off the screen. The expected order is
+written out by hand in `BACKDROP_FIXTURES`; `verify.server_backdrops` restates
+the server's scan, `verify` re-lists each folder and compares, probes each
+backdrop for 16:9, and fails if two are the same picture.
+`tests/test_backdrops.py` restates the scan a third time, differently, and
+checks the gap fixture really does tell "three in total" from "three in a
+row". `verify._artwork_kind` learned the numbered spellings and
+`extrafanart/`, spelled out rather than derived from `artwork.py`.
+
+**To measure** (`serve --fresh`, 12.0, then 10.11 pinned to
+`docker.io/jellyfin/jellyfin:10.11.11`): `BackdropImageTags` on all four items
+— count *and* order, matched to the stamps via
+`/Items/{id}/Images/Backdrop/{index}`; `ImageTags.Art` on `Backdrop
+Spellings`; and that the 10.11 order is the same.
+
+## 15. No NFO named an image, and no person had one — FIXED
+
+Every image in the library was a file beside its item. `<thumb>`,
+`<fanart>` and an actor's `<thumb>` — the way a Kodi-style library usually
+carries its artwork, and the *only* way a person gets an image without a
+remote provider — were never written. Every `Person` in the library came back
+with no Primary image, so a client's cast row had only placeholders to draw.
+
+What the server does, from source:
+
+* **`FetchThumbNode` takes an absolute URI only.** A relative path is logged
+  as an error and dropped. So the trick that keeps `collection.xml` working at
+  a host path and at `/media` alike does not work here.
+* **An `aspect` containing `.` is skipped** (`season.poster` and friends).
+* **No aspect means `poster`, or `fanart` inside `<fanart>`; any unknown
+  aspect means Primary.** `clearlogo` is Logo, `landscape` Thumb, `clearart`
+  Art, `discart` Disc, `banner` Banner, `fanart` Backdrop.
+* **The first image of each type wins, and inside `<fanart>` only the first
+  `<thumb>` is read at all** — `ReadToDescendant("thumb")` once, then out.
+* **An `http(s)` URL is downloaded at scan time, and the empty
+  `ImageFetchers` does not stop it.** It goes to `MetadataResult.RemoteImages`,
+  which `MetadataService.RefreshWithProviders` hands straight to
+  `ProviderManager.SaveImage(item, url, ...)` — not through any
+  `IRemoteImageProvider`, so the fetcher lists that keep TMDB out are never
+  consulted. This was the plan's open question; from source the download
+  happens.
+* **…unless the item already has that type.** `RefreshWithProviders` skips a
+  remote image whose type is already in `item.ImageInfos`, and the local-image
+  scan (`ValidateImages`) runs *before* it. So a sidecar of the same type wins
+  and the URL is never requested.
+* **A local path takes the other branch and wins the other way.** It goes to
+  `MetadataResult.Images` and through `MergeImages`, which replaces a sidecar
+  of the same type. And it must be a *bare* absolute path as the server sees
+  it: the raw string is passed to `DirectoryService.GetFile`, so a `file:///`
+  URI passes `Uri.TryCreate` and then fails the existence check.
+* **An actor's `<thumb>` is stored verbatim, not downloaded by the scan.**
+  `GetPersonFromXmlNode` reads it into `PersonInfo.ImageUrl`;
+  `LibraryManager.SavePeopleMetadataAsync` sets it as the Person's Primary
+  image *only if the Person has none yet* — people are shared by name across
+  the server, so the first NFO to give a face wins. The URL is fetched by
+  `ConvertImageToLocal` when the image is first refreshed or requested.
+
+**The decision: the local origin, not a `file:` path.** Both survive the
+parser, but a path has to name where the *server* sees the library, which
+differs between a host run and a container, and would need a new build flag.
+A URL on the origin needs nothing new: it is baked in at build time under the
+same `--stream-origin` as the `.strm` fixtures, it already reaches a podman
+container through pasta, and the path it takes is, from source, not gated by
+`ImageFetchers`. The cost is the one every origin fixture has: **the origin
+has to be running when the server first scans the item.** `serve` starts it
+before provisioning. A scan that runs while it is down leaves the item with
+no image — and because the NFO sets `lockdata`, a later scan never reads the
+NFO again, so the image does not arrive until `serve --fresh`.
+
+The origin stays flat. The plan suggested an `images/` subdirectory; the
+handler's traversal guard is "no `/` in the name", which is worth more than
+the tidiness, so images sit beside the clips under an `nfo-` prefix and are
+served as `image/jpeg` / `image/png` (`SaveImage` takes the MIME type from
+the response).
+
+**What shipped.**
+
+| Fixture | NFO says | Should come back as |
+| --- | --- | --- |
+| `NFO Images Only` | `season.poster`, `poster`, `clearlogo`, `landscape`, `banner`, one `<fanart>` holding two thumbs; no files beside it | Primary, Logo, Thumb, Banner and one Backdrop. The `season.poster` image is listed *before* the real poster and stamped "never kept", so if the dot rule ever stops holding it takes Primary visibly; the second fanart is stamped "never read" |
+| `NFO Versus Sidecar` | a poster stamped NFO, and a fanart; `poster.jpg` stamped SIDECAR beside it | the SIDECAR poster, and the NFO's backdrop |
+| `The Standard Show`'s three actors | `<thumb>` per actor | a Primary image on each `Person`, stamped PERSON |
+
+`verify.nfo_images` restates the parser, and `verify` re-reads each NFO,
+compares what the parser would keep against what the fixture declares, checks
+every URL is on the origin the library was built for and the file is there,
+probes each image's shape, and checks `NFO Versus Sidecar`'s rival still
+exists. `tests/test_nfo_images.py` restates the parser again and runs the real
+NFO writer. No other NFO names an image: two sources of artwork on every item
+would put them in competition everywhere.
+
+**To measure** (`serve --fresh`, 12.0 and 10.11): `ImageTags` and
+`BackdropImageTags` on both movies and which file each came from (the origin
+request log and the image bytes); that `NFO Versus Sidecar`'s poster URL is
+never requested; `People[].PrimaryImageTag` on The Standard Show and that
+`/Items/{personId}/Images/Primary` serves the PERSON image; and the failure
+mode — scan with the origin stopped, confirm no image and that an ordinary
+rescan does not recover it. If the remote download turns out to be gated
+after all, the fallback is a bare absolute path written from a new build flag
+naming the server's view of the library, and this section reopens.
+
+---
+
 ## Working on these
 
 Read `CLAUDE.md` first — the invariants there all apply, in particular:
