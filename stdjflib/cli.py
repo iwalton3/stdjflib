@@ -461,6 +461,9 @@ def cmd_verify(args) -> int:
     if report.box_sets:
         print(f"re-read {report.box_sets} collection(s) and resolved every "
               f"member the way the server resolves a linked child")
+    if report.naming:
+        print(f"re-checked {report.naming} naming fixture(s): NFOs that must "
+              f"leave the name to the path, 3D frame packing, disc stubs")
     for note in report.notes:
         print(f"  note: {note}")
     if not report.problems:

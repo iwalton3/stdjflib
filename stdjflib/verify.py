@@ -462,6 +462,103 @@ def check_books(manifest, report) -> int:
     return checked
 
 
+def check_naming(manifest, cfg, report) -> int:
+    """Re-check the fixtures whose subject is a *filename*.
+
+    Nothing about a naming fixture can be probed, and the server's parse is
+    not something a file can be checked against offline. What can go wrong on
+    this side, silently, is three things:
+
+    * **The NFO answers for the path.** A `<title>`, `<year>`, `<season>` or
+      `<episode>` that creeps back into one of these NFOs makes the fixture
+      pass whatever the filename says — an EPUB's `dc:title` once hid a whole
+      filename fixture exactly that way. So every NFO the manifest marks with
+      `nfo_omits` is re-read, must still say `lockdata`, and must carry none
+      of the fields it promised to leave out.
+    * **A 3D frame that is not packed as named.** Re-probed for the packed
+      frame size, and for Matroska's StereoMode where the container has one.
+    * **A disc stub that is not one.** It must still be a `.disc` with the
+      token the manifest recorded, and must not have become media.
+    """
+    import xml.etree.ElementTree as ET
+
+    checked = 0
+    for item in manifest.get("items", []):
+        omits = item.get("nfo_omits")
+        if omits:
+            checked += 1
+            path = item.get("nfo") or ""
+            try:
+                root = ET.parse(path).getroot()
+            except (OSError, ET.ParseError):
+                report.problems.append(
+                    f"{item['key']}: no readable NFO at {path}")
+                continue
+            if (root.findtext("lockdata") or "").strip() != "true":
+                report.problems.append(
+                    f"{item['key']}: NFO does not set lockdata — the server "
+                    f"would look this item up on the internet by whatever "
+                    f"name it parsed")
+            present = [tag for tag in omits if root.find(tag) is not None]
+            if present:
+                report.problems.append(
+                    f"{item['key']}: NFO carries {present}, which answer what "
+                    f"the filename is supposed to — the fixture would pass "
+                    f"whatever the name parsed to")
+
+        stereo = item.get("stereo")
+        if stereo:
+            checked += 1
+            data = ff.probe(item["path"], cfg.ffprobe)
+            video = [s for s in data.get("streams", [])
+                     if s.get("codec_type") == "video"]
+            if not video:
+                report.problems.append(f"{item['key']}: no video stream")
+                continue
+            v = video[0]
+            if (v.get("width"), v.get("height")) != (stereo["width"],
+                                                     stereo["height"]):
+                report.problems.append(
+                    f"{item['key']}: frame is {v.get('width')}x"
+                    f"{v.get('height')}, a {stereo['layout']} packing of this "
+                    f"library's eye is {stereo['width']}x{stereo['height']}")
+            fmt = (data.get("format") or {}).get("format_name") or ""
+            if "matroska" in fmt:
+                mode = (v.get("tags") or {}).get("stereo_mode")
+                if mode != stereo["mode"]:
+                    report.problems.append(
+                        f"{item['key']}: StereoMode is {mode!r}, expected "
+                        f"{stereo['mode']!r} for {stereo['layout']}")
+
+        stub = item.get("stub")
+        if stub is not None:
+            checked += 1
+            path = item["path"]
+            stem, ext = os.path.splitext(path)
+            # `StubResolver`'s token: the extension of the name without
+            # `.disc`, restated rather than imported.
+            token = os.path.splitext(stem)[1].lstrip(".") or None
+            if ext.lower() != ".disc":
+                report.problems.append(
+                    f"{item['key']}: a stub must end in .disc ({path})")
+            elif token != stub["token"]:
+                report.problems.append(
+                    f"{item['key']}: stub token is {token!r}, expected "
+                    f"{stub['token']!r}")
+            else:
+                try:
+                    with open(path, "rb") as fh:
+                        head = fh.read(256)
+                except OSError:
+                    head = b""
+                if b"<discstub>" not in head:
+                    report.problems.append(
+                        f"{item['key']}: not a <discstub> — a stub is a "
+                        f"placeholder, and media under that name is a "
+                        f"different fixture")
+    return checked
+
+
 @dataclasses.dataclass
 class Report:
     """What a verify run found.
@@ -477,6 +574,7 @@ class Report:
     streams: int = 0
     books: int = 0
     box_sets: int = 0
+    naming: int = 0
     problems: list = dataclasses.field(default_factory=list)
     notes: list = dataclasses.field(default_factory=list)
 
@@ -531,5 +629,6 @@ def run(cfg) -> Report:
     report.streams = check_streams(cfg.root, manifest, report)
     report.books = check_books(manifest, report)
     report.box_sets = check_box_sets(manifest, report)
+    report.naming = check_naming(manifest, cfg, report)
     report.files = checked
     return report

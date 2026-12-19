@@ -145,10 +145,13 @@ def _write(root: ET.Element, path: str) -> str:
     return path
 
 
-def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
-            rating: float, runtime_minutes: int, tags: list[str],
-            sort_title: str | None = None, mpaa: str | None = None,
-            people: bool = True) -> None:
+def _common(root: ET.Element, *, key: str, title: str | None, plot: str,
+            year: int | None, rating: float, runtime_minutes: int,
+            tags: list[str], sort_title: str | None = None,
+            mpaa: str | None = None, people: bool = True) -> None:
+    # `title` and `year` are None for an item whose name is the fixture: see
+    # `PATH_NAMED_MOVIE_FIELDS`. `_text` writes nothing for None, so the NFO
+    # then simply has no opinion and the resolver's answer stands.
     _text(root, "title", title)
     _text(root, "originaltitle", title)
     if sort_title:
@@ -156,7 +159,7 @@ def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
     _text(root, "plot", plot)
     _text(root, "outline", plot.split(".")[0] + "." if plot else "")
     _text(root, "year", year)
-    _text(root, "premiered", f"{year}-01-01")
+    _text(root, "premiered", f"{year}-01-01" if year else None)
     _text(root, "runtime", max(1, runtime_minutes))
     _text(root, "mpaa", mpaa or _seeded(key, RATINGS)[0])
 
@@ -216,14 +219,45 @@ def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
     _text(root, "dateadded", "2020-01-01 00:00:00")
 
 
+# What a movie NFO leaves out when the *path* is the fixture. Each is a field
+# `BaseNfoParser` reads and the resolver also sets, and the NFO's value would
+# win: `title` (and its two siblings `originaltitle`/`sorttitle`, which a
+# client shows in its place) answers what `CleanStrings` was asked, `year`
+# answers `CleanDateTimes`, and `premiered` answers it a second time —
+# `item.ProductionYear ??= releaseDate.Year`. With all four gone, the
+# backfill in `MetadataService` keeps the resolver's Name and ProductionYear.
+PATH_NAMED_MOVIE_FIELDS = ("title", "originaltitle", "sorttitle", "year",
+                           "premiered")
+
+# The episode equivalent. `season`, `episode` and `episodenumberend` are
+# `EpisodeNfoParser` cases that set exactly what `FillMissingEpisodeNumbers
+# FromPath` sets, and they run after it — so with any of them present the
+# filename could say anything and the episode would still be numbered right.
+PATH_NUMBERED_EPISODE_FIELDS = ("season", "episode", "episodenumberend")
+
+# And the season's: `seasonnumber` is the folder's parse restated, and the
+# title would name the season for it — "Season 2" over a folder that parsed
+# to 3 reads as correct and hides the parse entirely.
+PATH_NUMBERED_SEASON_FIELDS = ("seasonnumber", "title", "seasonname")
+
+
 def movie(path: str, *, key: str, title: str, plot: str, year: int,
           runtime_minutes: int, rating: float = 7.0, tags: list[str] | None = None,
           collection: str | None = None, sort_title: str | None = None,
-          mpaa: str | None = None) -> str:
+          mpaa: str | None = None, path_named: bool = False) -> str:
+    """A movie.
+
+    `path_named` is for a fixture whose subject is the name and year the
+    filename parses to. Everything in `PATH_NAMED_MOVIE_FIELDS` is left out —
+    an EPUB's `dc:title` once hid a whole filename fixture by agreeing with
+    it — and `lockdata` stays, because without it the server goes to the
+    internet with whatever it parsed.
+    """
     root = ET.Element("movie")
-    _common(root, key=key, title=title, plot=plot, year=year, rating=rating,
+    _common(root, key=key, title=None if path_named else title, plot=plot,
+            year=None if path_named else year, rating=rating,
             runtime_minutes=runtime_minutes, tags=tags or [],
-            sort_title=sort_title, mpaa=mpaa)
+            sort_title=None if path_named else sort_title, mpaa=mpaa)
     if collection:
         node = ET.SubElement(root, "set")
         _text(node, "name", collection)
@@ -257,8 +291,10 @@ def tvshow(path: str, *, key: str, title: str, plot: str, year: int,
     return _write(root, path)
 
 
-def season(path: str, *, key: str, title: str, plot: str, number: int,
-           year: int) -> str:
+def season(path: str, *, key: str, title: str | None, plot: str,
+           number: int | None, year: int) -> str:
+    """A season. `number` and `title` are None where the folder name is the
+    fixture — see `PATH_NUMBERED_SEASON_FIELDS`."""
     root = ET.Element("season")
     # Both spellings: `title` is `BaseNfoParser`'s and `seasonname` is
     # `SeasonNfoParser`'s own, and they set the same field. A series NFO's
@@ -284,7 +320,8 @@ def episode(path: str, *, key: str, title: str, plot: str, season_no: int,
             show_title: str | None = None, people: bool = True,
             airs_after_season: int | None = None,
             airs_before_season: int | None = None,
-            airs_before_episode: int | None = None) -> str:
+            airs_before_episode: int | None = None,
+            numbers: bool = True) -> str:
     """One episode.
 
     The three `airs_*` values are how a special says where it belongs in
@@ -293,15 +330,20 @@ def episode(path: str, *, key: str, title: str, plot: str, season_no: int,
     ignores them files every special at the end of the show instead of between
     the two episodes it sits between — which is the whole reason a Season 00
     exists.
+
+    `numbers=False` is for an episode whose *filename* is the fixture:
+    everything in `PATH_NUMBERED_EPISODE_FIELDS` is left out, so the numbers
+    the server shows are the ones it parsed and nothing else.
     """
     root = ET.Element("episodedetails")
     _text(root, "title", title)
     # SeriesName. Jellyfin has it from the folder already; a client that reads
     # the episode alone — a search hit, a Next Up card — does not.
     _text(root, "showtitle", show_title)
-    _text(root, "season", season_no)
-    _text(root, "episode", episode_no)
-    if end_episode is not None:
+    if numbers:
+        _text(root, "season", season_no)
+        _text(root, "episode", episode_no)
+    if end_episode is not None and numbers:
         # A file holding two episodes. Jellyfin reads the span from the
         # filename, but the NFO has to agree or the second one goes missing.
         _text(root, "episodenumberend", end_episode)

@@ -46,6 +46,11 @@ CHANNEL_NAMES = {
 # "Requested output format 'mkv' is not known" rather than anything about muxers.
 MUXERS = {
     "mkv": "matroska",
+    # Matroska's own extension for stereoscopic video. Jellyfin lists it as a
+    # video extension and nothing more: no `Format3DRules` token is "mk3d",
+    # so the extension alone does not make an item 3D. The `stereo_mode` tag
+    # does, when it is `left_right` — see `libraries.STEREO_MOVIES`.
+    "mk3d": "matroska",
     "ts": "mpegts",
     "m2ts": "mpegts",
     "wmv": "asf",
@@ -164,11 +169,48 @@ def _video_filters(rec: Recipe, label_file: str | None,
             f":boxborderw={max(4, size // 4)}:x={size // 2}:y=h-{size * 2}"
         )
 
+    if v.stereo:
+        # One picture, split into two eyes and packed. Labels are drawn before
+        # the split so each eye carries them, the way a real 3D master would.
+        # The label is part of the filter string rather than a graph of its
+        # own because `[a][b]` pads are legal mid-chain: "...,split[sl][sr];
+        # [sl][sr]hstack,..." is one chain to the caller.
+        stack = "hstack" if v.stereo.endswith("sbs") else "vstack"
+        chain.append(f"split[sl][sr];[sl][sr]{stack}")
+        if v.stereo.startswith("h"):
+            # Half resolution: each eye squeezed into half the frame, which is
+            # what makes the frame look wrong when a player shows it flat.
+            chain.append("scale=iw/2:ih" if stack == "hstack" else "scale=iw:ih/2")
+        # scale keeps the display aspect by changing the SAR; a packed frame
+        # is square-pixelled by definition and the squeeze is the format.
+        chain.append("setsar=1")
+
     if v.sar:
         chain.append(f"setsar={v.sar.replace(':', '/')}")
 
     chain.append(f"format={v.pix_fmt}")
     return chain
+
+
+# The Matroska `StereoMode` each packing is tagged with. Matroska is the one
+# container here with a field for it, and a file packed one way and tagged
+# another is worse than one not tagged at all.
+STEREO_MODES = {"hsbs": "left_right", "fsbs": "left_right",
+                "htab": "top_bottom", "ftab": "top_bottom"}
+
+
+def stereo_source_size(v) -> tuple[int, int]:
+    """The size of the one picture that becomes both eyes.
+
+    A half-resolution packing is two full pictures squeezed back into the
+    frame, so the source is the frame; a full one is two pictures side by side
+    (or stacked), so the source is half of it.
+    """
+    if v.stereo == "fsbs":
+        return v.width // 2, v.height
+    if v.stereo == "ftab":
+        return v.width, v.height // 2
+    return v.width, v.height
 
 
 def _audio_source(a, duration: int) -> tuple[str, str]:
@@ -202,6 +244,8 @@ def describe(rec: Recipe) -> str:
             bits.append("3:2 pulldown")
         if v.hdr:
             bits.append(v.hdr.upper())
+        if v.stereo:
+            bits.append(f"3D {v.stereo.upper()}")
         lines.append("  ".join(bits))
     else:
         lines.append("no video stream")
@@ -522,8 +566,9 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
             label_file = os.path.join(workdir, "label.txt").replace("\\", "/")
             with open(label_file, "w", encoding="utf-8") as fh:
                 fh.write(describe(rec) + "\n")
+        src_w, src_h = stereo_source_size(v)
         argv += ["-f", "lavfi", "-i",
-                 f"testsrc2=size={v.width}x{v.height}:rate={src_fps}"]
+                 f"testsrc2=size={src_w}x{src_h}:rate={src_fps}"]
         chain = _video_filters(rec, label_file, font_file)
         filter_parts.append(f"[{idx}:v]{','.join(chain)}[vout]")
         maps += ["-map", "[vout]"]
@@ -595,6 +640,9 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
             if encoder == "libx264":
                 codec_args += ["-x264opts",
                                "tff=1" if v.interlace == "tff" else "bff=1"]
+        if v.stereo and muxer_for(rec.container) == "matroska":
+            codec_args += ["-metadata:s:v:0",
+                           f"stereo_mode={STEREO_MODES[v.stereo]}"]
         if encoder in ("libx264", "libx265"):
             # Short GOPs keep seeking honest on files this small.
             codec_args += ["-g", str(max(12, int(_fps_float(v.fps) * 2)))]
