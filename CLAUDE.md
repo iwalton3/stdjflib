@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (562 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -988,6 +988,20 @@ hypothetical: the first real run lost Sintel at exactly that point. The check
 plus resume plus `attempts=5` is the whole mechanism — keep all three. Do not
 "simplify" it by trusting `urlopen` to raise.
 
+**Rotation, VFR and the VOB playlist are read from source, not yet measured.**
+`ProbeResultNormalizer` copies ffprobe's `rotation` into
+`MediaStream.Rotation` and nothing else from the matrix, so `o-mirror` should
+come back `Rotation -180`, indistinguishable from `o-rot180`. Frame-rate
+conditions use `ReferenceFrameRate`, which is `AverageFrameRate` when under
+1000 — about 37.9 for `f-vfr-mp4`, and 24 for the MKV. HEVC has no
+`bits_per_raw_sample` and the pixel-format fallback table names only 4:2:0
+and 4:4:4, so `p-hevc-422-10` should have `BitDepth` null, which passes any
+non-required `VideoBitDepth` condition. And `GetPrimaryPlaylistVobFiles`
+groups VOBs by `RightPart('_')`, the text after the *last* underscore — the
+segment number, not the title set — so `DVD Folder Rip` should play
+`VTS_01_1` + `VTS_02_1` (16 s) instead of title 1's two segments (20 s). No
+IFO is read anywhere. `docs/COVERAGE_GAPS.md` §24-§27 lists what to measure.
+
 ## Jellyfin server gotchas
 
 All of these were read out of `../jellyfin` and then confirmed against both a
@@ -1163,6 +1177,55 @@ it goes unnoticed.
 
 **`testsrc2` draws its own counter in the top-left.** Labels are offset below
 it rather than over it.
+
+**`testsrc2` rounds an odd size down to even, silently.** Ask it for
+1279x719 and it makes 1278x718. An odd frame is drawn one pixel larger and
+`scale`d to size — followed by `setsar=1`, because scale otherwise keeps the
+picture's shape by inventing a 11504:11511 sample aspect.
+
+**A display matrix needs `-noautorotate -display_rotation N [-display_hflip]`
+as *input* options on the video `-i`.** Without `-noautorotate` ffmpeg
+applies the matrix to the pixels and drops it — a correct-looking file with
+no rotation in it. `-metadata:s:v rotate=90`, the spelling every old answer
+gives, is ignored without a warning. Matroska and MP4 both carry the result.
+And ffprobe's `rotation` field reduces the matrix to one angle: a pure mirror
+comes back **-180**, the same number as a half turn, so `verify` compares the
+matrix entries rather than the angle.
+
+**`-color_primaries` and `-color_trc` do nothing from a filtergraph.** Only
+`-colorspace` of the three reaches the encoder; the other two come out
+`unknown`. `h-sdr-bt709` shipped like that from the first commit. Colour goes
+in through the `setparams` filter now (`Video.color_tags`), and `verify`
+reads all three back. HDR is unaffected because `-x265-params` carries its
+own `colorprim`/`transfer`.
+
+**libx265 writes open GOPs by default.** Every HEVC file here has CRA
+keyframes with RASL pictures unless `open-gop=0` is asked for, so the missing
+fixture was the *closed* one. A second `-x265-params` replaces the first
+rather than adding to it, which is what `_merge_x265_params` is for.
+
+**Variable frame rate is a header lie in Matroska.** Three segments at 24,
+30 and 60 fps concatenated and muxed with `-fps_mode passthrough` keep their
+own timestamps in both MKV and MP4, but ffprobe reports the MKV as
+`r_frame_rate` = `avg_frame_rate` = 24. Only MP4 admits it, so `verify`
+counts frames per segment window instead of trusting either header.
+
+**ffmpeg has no switch for "Matroska without Cues".** `-live 1` and writing to
+a pipe both drop the Cues *and* the segment duration. `generate.strip_cues`
+overwrites the Cues element and its SeekHead entry with EBML Void in place,
+which keeps every offset; `verify.mkv_segment_children` is a second walker.
+
+**H.264 monochrome and full range probe identically.** libx264 encodes `gray`
+as 4:0:0 and forces the full-range flag; ffprobe reports `yuvj420p`, `pc`,
+High for both. `verify` reads `chroma_format_idc` out of the SPS with
+`trace_headers`, the only place it exists. VP9 alpha is similar: WebM keeps it
+outside the pixel format, so ffprobe says `yuv420p` and only the
+`alpha_mode` tag shows it.
+
+**Homebrew's ffmpeg 9.1 cannot build this library.** It has no `drawtext`
+(no freetype) and no `-filter_complex_script`, which 8.0 removed in favour of
+`-/filter_complex`. Build with `--ffmpeg`/`--ffprobe` pointing at
+jellyfin-ffmpeg (7.1 here), which is also what the server probes with.
 
 ## VobSub, specifically
 

@@ -137,7 +137,53 @@ def build_test_media(root: str, cfg) -> list[dict]:
     ordered = sorted((r for r in recipes.for_tier(cfg.tier)
                       if r.library == "Test Media"),
                      key=lambda r: -(r.duration * (r.video.height if r.video else 1)))
-    return [item for item in _run_all([task(r) for r in ordered], cfg) if item]
+    made = [item for item in _run_all([task(r) for r in ordered], cfg) if item]
+    return made + build_dvd_folder(root, cfg)
+
+
+def build_dvd_folder(root: str, cfg) -> list[dict]:
+    """A `VIDEO_TS` folder rip: five VOBs, no IFO, one movie.
+
+    No IFO because the server reads none: `IsDvdDirectory` wants a folder
+    called VIDEO_TS holding a `.vob`, and `GetPrimaryPlaylistVobFiles` picks
+    what plays from the filenames alone. `recipes.DVD_FILES` says what each
+    file is and what that rule does with it.
+    """
+    folder = os.path.join(root, f"{recipes.DVD_TITLE} ({YEAR})")
+    video_ts = os.path.join(folder, "VIDEO_TS")
+    wanted = [r for r in recipes.for_tier(cfg.tier) if r.library == "DVD Folder"]
+
+    def task(rec):
+        def run():
+            name, _what = recipes.DVD_FILES[rec.key]
+            media = os.path.join(video_ts, name)
+            if not _emit(rec, media, cfg):
+                return None
+            return {"library": "Test Media", "key": rec.key, "path": media,
+                    "group": recipes.DVD_TITLE}
+        return run
+
+    made = [item for item in _run_all([task(r) for r in wanted], cfg) if item]
+    if made and not cfg.dry_run:
+        # VIDEO_TS/VIDEO_TS.nfo is the first place `MovieNfoSaver` looks for
+        # a DVD, ahead of movie.nfo.
+        nfo.movie(
+            os.path.join(video_ts, "VIDEO_TS.nfo"),
+            key="dvd-folder", title=recipes.DVD_TITLE, year=YEAR,
+            plot=("A DVD folder rip with no IFO files, which the server never "
+                  "reads. Title 1 is two 10-second segments; title 2 is a "
+                  "6-second bonus. Read from source, not yet measured: the "
+                  "server's playlist rule groups VOBs by the text after the "
+                  "last underscore — the segment number — so it plays "
+                  "VTS_01_1 then VTS_02_1 (16 s, the second labelled 'Title "
+                  "2') where a disc player plays VTS_01_1 then VTS_01_2 "
+                  "(20 s). The menus, VIDEO_TS.VOB and VTS_01_0.VOB, must "
+                  "never play."),
+            runtime_minutes=1, tags=["stdjflib", "generated", "DVD"],
+        )
+        artwork.folder_images(folder, "dvd-folder", recipes.DVD_TITLE, cfg,
+                              kinds=("poster",), subtitle="VIDEO_TS")
+    return made
 
 
 # --------------------------------------------------------------------------
@@ -1791,6 +1837,17 @@ def build_home_videos(root: str, cfg) -> list[dict]:
                                            kinds=(kind,), subtitle=folder)
                 made.append({"library": "Home Videos", "key": rec.key,
                              "path": path})
+    # Phone footage: the rotated recipes, which are declared in `recipes.py`
+    # so `verify` reads their display matrices back.
+    phone = [r for r in recipes.for_tier(cfg.tier) if r.library == "Home Videos"]
+    for rec in phone:
+        path = os.path.join(root, rec.group, f"{rec.title}.{rec.container}")
+        if _emit(rec, path, cfg):
+            if not cfg.dry_run:
+                artwork.sidecar_images(path, rec.key, rec.title, cfg,
+                                       kinds=("thumb",), subtitle=rec.group)
+            made.append({"library": "Home Videos", "key": rec.key,
+                         "path": path})
     return made
 
 

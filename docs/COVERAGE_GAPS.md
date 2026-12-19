@@ -742,6 +742,167 @@ value survives only where no provider spoke.
 
 ---
 
+# Video streams
+
+Raised with the PR 5 plan. Before it the matrix had 4:2:0 at 8 and 10 bit,
+one 4:2:2 file at each depth, nothing rotated, every file constant frame
+rate, every size even, and `verify` read back neither the pixel format nor
+any colour tag. The server side is `ProbeResultNormalizer` (what lands in
+`MediaStream`) and `StreamBuilder`/`ConditionProcessor` (which of those
+fields a device profile can refuse).
+
+Everything below about the **server** was read from `../jellyfin` and is
+**not yet measured**. Everything about the **files** was measured with
+ffprobe and is enforced by `verify`.
+
+## 24. Every file had the same pixel format, more or less — FIXED
+
+A client that matches on codec name alone direct-plays a 4:4:4 H.264 and
+fails, and nothing here could show it. There is no `PixelFormat` condition in
+`ConditionProcessor` at all, so `VideoProfile` and `VideoBitDepth` are the
+only fields a client can refuse these by.
+
+**What shipped.** A `Pixel Formats` group: `p-h264-444` (High 4:4:4
+Predictive), `p-h264-gray` (4:0:0), `p-h264-fullrange`, `p-hevc-422-10`,
+`p-hevc-444-10`, `p-hevc-main12`, `p-av1-10`, `p-vp9-profile2`,
+`p-vp9-alpha`, `p-prores-4444`. The three H.264 files are minimal; the rest
+are standard. `Video.probed_pix_fmt` and `probed_profile` say what ffprobe
+reports where it is not what was encoded, and `verify` now compares the pixel
+format of **every** video recipe, not only these.
+
+What probing found, each a different shape from the plan's table:
+
+* **libx265 reports all three RExt files as profile `Rext`.** 4:2:2 10-bit,
+  4:4:4 10-bit and 12-bit 4:2:0 are one string to the server.
+* **H.264 monochrome is invisible.** libx264 writes `chroma_format_idc 0`
+  and forces the full-range flag; ffprobe says `yuvj420p`, `pc`, High —
+  identical to the full-range file. `verify` reads the SPS with
+  `trace_headers` instead.
+* **VP9 alpha is not in the pixel format.** WebM stores it in
+  BlockAdditional; ffprobe says `yuv420p` and the track carries
+  `alpha_mode=1`, which is what `verify` checks.
+* **ProRes 4444 decodes as `yuva444p12le`** from a 10-bit encode.
+
+**To measure.** From source, `p-hevc-422-10` should come back with
+`BitDepth` **null**: ffprobe gives HEVC no `bits_per_raw_sample`, and the
+normalizer's pixel-format fallback names `yuv420p`, `yuv444p` and their 10 and
+12-bit forms only. An unknown value satisfies any condition not marked
+`IsRequired`, so a "bit depth ≤ 8" profile would let it through. Check
+`MediaStreams[0]` `PixelFormat`, `Profile`, `BitDepth`, `ColorRange` for all
+ten, then `PlaybackInfo` with a profile limiting H.264 to High and HEVC to
+Main/Main 10.
+
+## 25. Nothing was rotated, and nothing had a variable frame rate — FIXED
+
+Rotation is the commonest property of real home video and every file here
+was upright. Every file was constant frame rate.
+
+**What shipped.**
+
+* **Rotation**: `o-rot90`, `o-rot180`, `o-rot270`, `o-mirror` and an
+  unrotated 720x1280 `o-portrait` control in a `Rotation` group (MP4), and
+  the same five as `.mov` phone footage in `Home Videos/2021 Phone/`. The
+  spelling that works is `-noautorotate -display_rotation N
+  [-display_hflip]` as input options; without `-noautorotate` ffmpeg bakes
+  the turn into the pixels and drops the matrix, and `-metadata rotate=` is
+  ignored. The picture is drawn turned back the other way, so it is upright
+  only in a player that applies the matrix.
+* **VFR**: `f-vfr-mp4` and `f-vfr-mkv`, three 7-second segments at 24, 30
+  and 60 fps through `concat` and `-fps_mode passthrough`. Both files really
+  are VFR; `verify` counts frames per segment window to prove it.
+* **Frame sizes**: `z-odd-444` (1279x719, 4:4:4, since libx264 refuses an
+  odd 4:2:0 frame) and `z-1918x1080`. `testsrc2` silently rounds an odd size
+  down, so odd frames are drawn larger and scaled.
+
+Two things probing found:
+
+* **ffprobe cannot tell a mirror from a half turn.** Its `rotation` for a
+  pure horizontal mirror is **-180**, the same as for 180. Only the display
+  matrix differs, so `verify` checks the matrix entries against a measured
+  table. `ProbeResultNormalizer` copies `rotation` and nothing else, so the
+  server should report both as `Rotation -180`, and a client that turns the
+  picture by `Rotation` shows the mirrored file upside down.
+* **Matroska hides VFR.** ffprobe reports the MKV as 24/24; the MP4 as
+  `r_frame_rate` 24 against an average of about 37.9 (jellyfin-ffprobe 7.1;
+  9.1 says 120 for the first). `StreamBuilder` conditions on
+  `ReferenceFrameRate`, the average.
+
+**To measure.** `Rotation` on all five rotation fixtures in both libraries
+(and whether 180 comes back `-180` or `180` from jellyfin-ffprobe);
+`RealFrameRate`/`AverageFrameRate` on both VFR files; `Width`/`Height` and
+`IsAnamorphic` on `z-odd-444`. Then `PlaybackInfo` with a `VideoRotation`
+condition, which should give `VideoRotationNotSupported`.
+
+## 26. Seeking and colour tagging were never stressed — FIXED
+
+Every file had a 2-second GOP and a Cues index, and colour tags were never
+read back.
+
+**What shipped.**
+
+* `k-long-gop` (standard): a 600-frame GOP on a 60-second clip with
+  scene-cut detection off. `verify` checks every keyframe gap is exactly 600.
+* `k-no-cues`: Matroska with the Cues element and its SeekHead entry voided
+  in place by `generate.strip_cues`. ffmpeg's own routes (`-live 1`, a pipe)
+  also drop the duration. `verify` walks the EBML itself.
+* `k-hevc-open-gop` and `k-hevc-closed-gop`. **The plan had this backwards:**
+  libx265 writes open GOPs by default, so every HEVC file here already had
+  CRA keyframes and the missing case was the closed one. `verify` reads NAL
+  types with `trace_headers`.
+* `h-untagged`, `h-bt601-hd` (BT.601 on a 1080p frame) and `h-hdr10-bare`
+  (PQ with neither a mastering-display nor a content-light SEI; plain
+  `hdr10=1` would still emit the latter). `verify` now checks primaries,
+  transfer and matrix on every recipe that declares them, including the HDR
+  ones, and the presence or absence of the static metadata.
+
+**A bug this found in an existing fixture.** `h-sdr-bt709` set
+`-color_primaries`/`-color_trc`/`-colorspace` as output options, and from a
+filtergraph ffmpeg honours only `-colorspace`: the file has been
+`unknown/unknown/bt709` since the first commit. It now goes through
+`setparams` and is fully tagged. Note also that libx264 writes no colour
+description unless asked, so most of the matrix was always untagged;
+`h-untagged` is the one that says so.
+
+**To measure.** `VideoRange`/`VideoRangeType` on `h-hdr10-bare` — from
+source, `GetVideoColorRange` decides on `ColorTransfer` alone, so it should
+be HDR10 like `h-hdr10`. `ColorSpace`/`ColorPrimaries`/`ColorTransfer` on
+`h-untagged` (expect null) and `h-bt601-hd`. Trickplay image count on
+`k-long-gop`, and seek behaviour and `RunTimeTicks` on `k-no-cues`.
+
+## 27. No program streams, no DVD — FIXED
+
+No `.vob`, `.mpg`, `.m4v` or `.mts` anywhere, all of which are in
+`NamingOptions.VideoFileExtensions`, and no MPEG-1 video.
+
+**What shipped.** `c-vob` (MPEG-2, AC-3 and a VobSub in the `vob` muxer),
+`c-mpg` (MPEG-1 video and MP2 in the `mpeg` muxer), `c-m4v` (`ipod` muxer,
+`M4V ` brand) and `c-mts`, all minimal. `MUXERS` learned the four.
+
+**The `VIDEO_TS` stretch shipped too, because the server needs no IFO.**
+Read from source: `IsDvdDirectory` wants a folder named `VIDEO_TS` holding a
+`.vob`, and `MediaEncoder.GetPrimaryPlaylistVobFiles` picks what plays from
+the filenames alone — it drops `VIDEO_TS.VOB` and `*_0.VOB` as menus, then
+groups by `RightPart('_')`. That is the text after the **last** underscore,
+which for `VTS_01_2` is `2`: the segment number, not the title set. With no
+VOB over 900 MB it keeps the group of the first file, so the playlist is
+every title set's first segment. `Test Media/DVD Folder Rip (2020)/VIDEO_TS/`
+is shaped to expose it: `VTS_01_1` and `VTS_01_2` (10 s each, the main
+title), `VTS_02_1` (6 s, a bonus), and two menus that must never play, each
+labelled on screen. A disc player plays 20 s of title 1; the server should
+play 16 s, the second half of it labelled "Title 2". On a real disc the
+big-title branch has the same bug: it collects every title's segments whose
+*numbers* match the main title's large ones. The NFO is
+`VIDEO_TS/VIDEO_TS.nfo`, the first path `MovieNfoSaver` checks for a DVD.
+`test_video_streams.py` restates the rule and asserts the fixture still
+separates the two answers.
+
+**To measure.** That `DVD Folder Rip` resolves as one Movie with
+`VideoType` Dvd; its `RunTimeTicks` (16 s predicted, 20 s correct); what a
+`PlaybackInfo` returns and what a transcode actually plays; and `Container`
+and stream lists for the four loose containers.
+
+---
+
 ## Working on these
 
 Read `CLAUDE.md` first — the invariants there all apply, in particular:
