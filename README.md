@@ -32,7 +32,9 @@ Shows/           eight series covering season folders, absolute numbering,
                  date-based episodes, double episodes, gaps, flat layouts,
                  multi-version episodes, .strm stream files
 Music/           FLAC, MP3, Opus, ALAC; embedded and folder art; multi-disc,
-                 various-artists, an untagged album, and one of .strm tracks
+                 various-artists, an untagged album, and one of .strm tracks;
+                 ReplayGain, hi-res rates, every music container, cue sheets,
+                 release-type folders and every disc-folder spelling
 Music Videos/    artist/track layout with musicvideo NFOs
 Photos/          all eight EXIF orientations, and several image formats
 Home Videos/     dated folders of short clips
@@ -136,6 +138,21 @@ broadcast case) and an arbitrary 3:2 sample aspect MPEG-2 cannot express ·
 **Structure** chapters · six audio tracks with language and default flags ·
 video with no audio · audio with no video · one-frame and three-hour runtimes ·
 a truncated file and a zero-byte file
+
+**Music** **ReplayGain** on tones at known levels, tagged so that applying
+the gain plays a level album and ignoring it plays one that steps — in Vorbis
+comments and ID3 `TXXX`, in every spelling the parser has a branch for, one
+the parser discards, one with no tag, tracks that disagree on the album gain,
+and Opus R128 tags the server never reads · **hi-res** FLAC at 24/96 and
+24/192, ALAC at 24/96 and 32-bit float WAV at 96 kHz, beside a 16/44.1
+baseline · WAV, AIFF, WMA, WavPack, Ogg Vorbis, AAC and Matroska audio as
+tracks, plus a `.tta` the server's extension list leaves out · **cue sheets**:
+a one-file rip with a `.cue`, one with the sheet in a tag, and a lone `.cue`
+that makes an empty album · **release-type folders**
+(`albums/`, `singles/`, `eps/`, `live/`) under an artist, with a control ·
+**every disc-folder prefix** the server stacks on, and two spellings that
+split an album in two. DSD and APE are absent because ffmpeg cannot encode
+either; see `docs/COVERAGE_GAPS.md` §16–§20
 
 **Books** EPUB in **both dialects** — EPUB 3 with a nav document, and
 EPUB 2.0.1 with an NCX, calibre metadata, MARC relator roles and an embedded
@@ -1193,10 +1210,11 @@ be checked mechanically. A QA library is not worth a copyright argument.
 python3 -m unittest discover -s tests -t .
 ```
 
-331 tests, well under a second, needing no ffmpeg, server or container
+551 tests, well under a second, needing no ffmpeg, server or container
 runtime. They cover the matrix's internal consistency, the licence rules, NFO
 output and determinism, ffmpeg argument assembly, the Books library's naming
-and archive rules, and the VobSub encoder.
+and archive rules, the Music library's ReplayGain arithmetic and folder
+rules, and the VobSub encoder.
 
 Two of them are round-trips against a reference implementation written in the
 test rather than a call back into the writer, because both formats are ones a

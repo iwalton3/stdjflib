@@ -461,6 +461,9 @@ def cmd_verify(args) -> int:
     if report.box_sets:
         print(f"re-read {report.box_sets} collection(s) and resolved every "
               f"member the way the server resolves a linked child")
+    if report.music:
+        print(f"re-read {report.music} music track(s) and folder(s) for the "
+              f"rate, depth, gain tags, loudness and layout a scan depends on")
     for note in report.notes:
         print(f"  note: {note}")
     if not report.problems:

@@ -740,6 +740,301 @@ have been: **first writer into `temp` wins**, providers run before the
 backfill, so a provider value always beats a resolver value and a resolver
 value survives only where no provider spoke.
 
+# Music
+
+Raised 2026-12-19 from a comparison against `../jellyfin`. `build_music` made
+eight albums: FLAC, MP3, Opus and ALAC at CD rates, one two-disc set spelled
+`Disc N`, a compilation, an untagged album and one of `.strm` tracks. Every
+section below is a server rule that none of them could reach.
+
+Every rule was read from source — `AudioFileProber.cs`, `AudioResolver.cs`,
+`MusicAlbumResolver.cs`, `MusicArtistResolver.cs`, `AlbumParser.cs` and
+`NamingOptions.cs` on `master` — and then measured on a source build of
+master `4ed6ac128a` (reports 13.0.0) after `serve --fresh`. Each section ends
+with what was measured; where the measurement disagreed with the source
+reading, the section says so.
+
+## 16. No track carried a ReplayGain tag — FIXED
+
+`AudioFileProber` reads exactly two tags, through ATL's `AdditionalFields`:
+
+```csharp
+TryGetSanitizedAdditionalFields(track, "REPLAYGAIN_TRACK_GAIN", out var trackGainTag);
+...
+if (trackGainTag.EndsWith("db", StringComparison.OrdinalIgnoreCase))
+    trackGainTag = trackGainTag[..^2].Trim();
+if (float.TryParse(trackGainTag, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
+    && float.IsFinite(value))
+    audio.NormalizationGain = value;
+
+if (audio.AlbumEntity is not null && !audio.AlbumEntity.NormalizationGain.HasValue)
+    ... the same for "REPLAYGAIN_ALBUM_GAIN", into audio.AlbumEntity.NormalizationGain
+```
+
+So:
+
+* the lookup is **case-sensitive** on the key (`TryGetValue`, then an
+  mka-style `track.replaygain_track_gain` fallback) — and ATL hands both a
+  Vorbis comment and an ID3 `TXXX` description over under the upper-case
+  key: the FLAC and the MP3 tracks are read alike (measured);
+* a trailing `dB` is stripped in either case, and a value that does not
+  parse, or parses to NaN or infinity, is discarded without a word
+  (measured);
+* **the album's gain is first-writer-wins, and a scan never writes it.**
+  It is set from a track only while the album has none — but on a fresh scan
+  it is set from *no* track: measured across three `--fresh` scans,
+  `AlbumNormalizationGain` was null on every track and `NormalizationGain`
+  null on every album, identically each time. It appears only when a track
+  is refreshed after the album exists (`POST /Items/{id}/Refresh`,
+  `FullRefresh`): refreshing `Album Gain Says -12` set `-12` for all three
+  tracks, and refreshing `Album Gain Says -6` after it left it at `-12`. And
+  that value **is never persisted** — nothing in the prober saves the album
+  — so after a restart it is gone again;
+* **no R128 tag is read anywhere.** `R128_TRACK_GAIN` and `R128_ALBUM_GAIN`,
+  the Opus spellings, have no reader in the tree;
+* what a client receives is `NormalizationGain` and `AlbumNormalizationGain`
+  on the DTO, and `DtoService` prefers `-18 - LUFS` over the tag whenever the
+  item has a `LUFS` — which only the normalisation task writes.
+
+`AudioNormalizationTask` computes `LUFS` for a track only when it has
+**neither** `NormalizationGain` nor `LUFS`, and for an album only when it has
+neither and holds more than one file track. It never overwrites a tagged
+value; it fills in the untagged and the discarded ones — two of the six
+tracks below, both Opus tracks, and every album. It also runs only over
+libraries with `EnableLUFSScan`, which `provision.library_options` sets
+**false**: on a library this tool provisioned the task completes and
+changes nothing (measured).
+
+**What shipped.** `Music/Loudness Lab/`, three albums. Every track is one
+440 Hz sine at a known peak level, so its loudness is arithmetic rather than a
+measurement: `20·log10(A) − 0.691` LUFS (BS.1770 for an identical stereo
+pair; K-weighting is flat to 0.1 dB at 440 Hz, and ffmpeg's `ebur128` agrees
+to its own 0.1 LU). Each gain tag is the distance from there to −18, so a
+client that applies `NormalizationGain` plays a level album and one that does
+not plays one that steps by six decibels a track.
+
+| Album | Track | Peak | `REPLAYGAIN_TRACK_GAIN` | What it tests |
+| --- | --- | --- | --- | --- |
+| `ReplayGain Levelled` (FLAC) | 1 | −3 dBFS | `-14.31 dB` | the ordinary spelling |
+| | 2 | −9 | `-8.31` | no unit at all |
+| | 3 | −15 | `-2.31 db` | the unit in lower case |
+| | 4 | −21 | `+3.69 dB` | a positive gain with an explicit sign |
+| | 5 | −12 | `NaN dB` | parses to NaN, so it is discarded |
+| | 6 | −6 | *(none)* | no tag; the normalisation task's job |
+| `Album Gain Disagrees` (MP3, `TXXX`) | 1–3 | −3, −9, −15 | levelled | `REPLAYGAIN_ALBUM_GAIN` is `-6.00 dB` on track 1 and `-12.00 dB` on 2 and 3, so which one wins says which was probed first |
+| `R128 Tags Only` (Opus) | 1–2 | −3, −15 | *(none)* | `R128_TRACK_GAIN`/`R128_ALBUM_GAIN` in Q7.8 relative to −23, and nothing the server reads |
+
+The levelled album's tracks 1–5 carry one shared album gain, the
+ungated power mean of all six. `verify` re-reads every tag by its exact key,
+checks the ones that must be absent are, and **measures** each tone with
+`ebur128`: within 0.5 LU of where the tags assume it is, and — wherever the
+restated parser accepts the gain — within 0.5 LU of −18 once applied.
+`test_music.py` checks the same arithmetic on the amplitude handed to ffmpeg.
+
+**Measured** (the "after" column with `EnableLUFSScan` switched on, on a
+throwaway server holding only `Loudness Lab` and `Cue Sheets`):
+
+| Track | `NormalizationGain` after the scan | after `AudioNormalizationTask` |
+| --- | --- | --- |
+| Levelled 1, `-14.31 dB` | −14.31 | −14.31 |
+| Levelled 2, `-8.31` | −8.31 | −8.31 |
+| Levelled 3, `-2.31 db` | −2.31 | −2.31 |
+| Levelled 4, `+3.69 dB` | 3.69 | 3.69 |
+| Levelled 5, `NaN dB` | null | −5.3 |
+| Levelled 6, no tag | null | −11.3 |
+| Disagrees 1–3 (`TXXX`) | −14.31, −8.31, −2.31 | unchanged |
+| R128 1–2 | null, null | −14.3, −2.3 |
+
+| Album | `AlbumNormalizationGain` after the scan | after the task |
+| --- | --- | --- |
+| `ReplayGain Levelled` | null | −10.2 |
+| `Album Gain Disagrees` | null | −10.5 |
+| `R128 Tags Only` | null | −11.6 |
+
+So the task's track values land within 0.01 dB of the arithmetic, and the
+steps really do disappear once it has run. Its album values are `ebur128`'s
+*gated* integrated loudness of the concatenated tracks, which is why the
+levelled album comes back −10.2 rather than the −9.44 the tags carry (the
+ungated power mean). Two things showed only when measured: the task's album
+`LUFS` was in the database at once but the API went on reporting no album
+gain until the server was restarted, while the track values showed
+immediately; and the single-track cue-sheet albums got no album value, as
+the `> 1` track rule says. `DtoService` exposes the result only as
+`NormalizationGain`; `LUFS` itself is not on the DTO.
+
+## 17. Every track was 44.1 kHz — FIXED
+
+Nothing exercised `BitDepth` or `SampleRate` above CD rates, so a device
+profile's `AudioSampleRateNotSupported` and `AudioBitDepthNotSupported`
+transcode reasons had nothing to fire on. (One thing the comparison turned
+up: ffmpeg's FLAC encoder picks `s32` for a floating-point source, so the
+existing FLAC albums are 24-bit at 44.1 kHz, not the 16-bit they look like.
+They are left alone; the baseline below is 16-bit on purpose.)
+
+**What shipped.** `Music/Sample Rates/`, two ten-second tracks each:
+
+| Album | Codec | Rate | Bits | Tier |
+| --- | --- | --- | --- | --- |
+| `Red Book 16-bit 44.1 kHz` | FLAC | 44 100 | 16 | minimal |
+| `FLAC 24-bit 96 kHz` | FLAC | 96 000 | 24 | minimal |
+| `FLAC 24-bit 192 kHz` | FLAC | 192 000 | 24 | **standard** |
+| `ALAC 24-bit 96 kHz` | ALAC in `.m4a` | 96 000 | 24 | minimal |
+| `Float WAV 32-bit 96 kHz` | `pcm_f32le` | 96 000 | 32 | minimal |
+
+`verify` re-probes the sample rate and the bit depth (`bits_per_raw_sample`,
+falling back to `bits_per_sample` for PCM). **DSD cannot be done:** ffmpeg
+decodes `.dsf` and `.dff` and has no DSD encoder of any kind, so there is no
+way to write one with the tools this project allows.
+
+Beside them, `Music/Container Shelf/Every Container` holds one track per
+container a music library accepts that the library otherwise reached only
+inside an mkv in `Test Media/`: `.wav`, `.aiff` (with an ID3 chunk), `.wma`,
+`.wv`, `.ogg` (Vorbis), `.m4a` (AAC) and `.mka`. Its eighth file is a True
+Audio `.tta`, which ffmpeg writes and **`AudioFileExtensions` does not
+list**, so it is never an item: seven tracks from eight files (measured).
+**APE cannot be done** either: ffmpeg decodes Monkey's Audio and cannot
+encode it.
+
+**Measured.** `BitDepth` and `SampleRate` come back exactly as the table
+says on every track — 16/44 100, 24/96 000, 24/192 000, 24/96 000 for the
+ALAC, 32/96 000 for the float WAV. `PlaybackInfo` with a device profile that
+direct-plays every codec here under a `CodecProfile` of `AudioSampleRate ≤
+48000` and `AudioBitDepth ≤ 16` direct-plays the Red Book album and refuses
+all eight hi-res tracks, each with `TranscodeReasons=AudioSampleRateNotSupported,
+AudioBitDepthNotSupported` and a transcoding URL carrying
+`AudioSampleRate=48000` (and no bit-depth parameter).
+
+All seven `Every Container` tracks come back with their title tag as `Name`,
+including the WAV. The WAV has no `album_artist` and still comes back with
+`AlbumArtists` `Container Shelf`, from its `artist`; what it does lack is a
+disc number, so its `ParentIndexNumber` is null where the other six say 1 —
+the float WAVs in `Sample Rates` likewise. Lossy codecs report no
+`BitDepth`. The `.tta` produces no item, and nothing is logged for it.
+
+## 18. Cue sheets were absent — FIXED
+
+The single-file rip with a `.cue` is the commonest lossless layout there is,
+and the server does nothing with it. `.cue` is in
+`AudioFileExtensions`, and `AudioResolver.Resolve` then returns null for it
+outright (the comment says "if audio file exists of same name", the code
+checks nothing of the sort). No other file in the tree mentions `.cue` or
+`CUESHEET`. So a one-file album is one long track.
+
+**The plan assumed a lone `.cue` would produce nothing. It produces an
+empty album.** `MusicAlbumResolver.ContainsMusic` decides whether
+a folder holds music with `AudioFileParser.IsAudioFile`, which is the
+extension list — and `.cue` is on it. A folder holding only a cue sheet is
+therefore a `MusicAlbum`, and since `AudioResolver` then refuses the one file
+in it, an album with no tracks.
+
+**What shipped.** `Music/Cue Sheets/`:
+
+| Folder | Contents | Measured |
+| --- | --- | --- |
+| `One File Album With A Cue Sheet (2024)` | `album.flac` (30 s, three pitches) and `album.cue` indexing them at 0, 10 and 20 s | one 30-second track, no chapters; no item for the `.cue` |
+| `Cue Sheet In A Tag (2024)` | `album.flac` with the same sheet in a `CUESHEET` Vorbis comment | one 30-second track, no chapters; the tag is not read |
+| `Lone Cue Sheet` | `album.cue` naming an `album.flac` that is not there | **a `MusicAlbum` with no tracks**, `ChildCount` 0, no album artist |
+
+The `CUESHEET` *comment* is what foobar2000 and EAC write; FLAC's native
+`CUESHEET` metadata block is a different thing, and ffmpeg cannot write one.
+The pitch changes exactly where the cue sheet says the songs do, so a player
+that does honour it is audibly right. `verify` checks each folder still has
+the shape it depends on, and `test_music.py` that the sheet names the file
+and its indexes are in order and within the audio.
+
+**Measured.** All three folders are `MusicAlbum`s under the `Cue Sheets`
+`MusicArtist`, exactly as the table says, and the empty album survives: it
+was still there, with no children, after two further ordinary scans on a
+restarted server.
+
+## 19. Release-type folders under an artist were never used — FIXED
+
+`NamingOptions.ArtistSubfolders` lists `albums`, `broadcasts`, `bootlegs`,
+`compilations`, `dj-mixes`, `eps`, `live`, `mixtapes`, `others`, `remixes`,
+`singles`, `soundtracks`, `spokenwords` and `streets`. It is used twice, and
+**only one of the two uses works**:
+
+* `MusicArtistResolver` takes a folder for an artist the moment one of its
+  children is named one of these. This is what makes `Artist/albums/X/` an
+  artist at all — without it, `albums/` is a folder of albums and *it* would
+  be taken for the artist.
+* `MusicAlbumResolver.IsMusicAlbum` means to say "a release-type folder is
+  never an album", and compares `Path.GetDirectoryName(args.Path)` — the
+  **whole parent path** — against the bare name `albums`. For any absolute
+  path that is never equal, so the check is dead. What keeps `albums/` from
+  being an album is something else: `ContainsMusic` stops at the first
+  subfolder holding music that is not a disc folder. What happens to loose
+  tracks put directly in `albums/` is not measured: no fixture here has
+  any.
+
+**What shipped.** `Music/Release Type Folders/` with `albums/A Studio
+Album`, `singles/A Single`, `eps/An EP` and `live/A Live Album`; each should
+be an album under one artist, and no release-type folder an album itself.
+And a control, `Music/Unlisted Subfolder/collected/A Collected Album`: the same
+layout under a name that is not on the list, where the outer folder is a
+plain folder and `collected/` is taken for the artist.
+`verify` restates the list and checks both folders against it.
+
+**Measured.**
+
+| Path | Item |
+| --- | --- |
+| `Release Type Folders` | `MusicArtist` |
+| `Release Type Folders/albums`, `singles`, `eps`, `live` | `Folder` |
+| `…/albums/A Studio Album (2024)` and the other three | `MusicAlbum`, parent the `Folder` |
+| `Unlisted Subfolder` | `Folder` |
+| `Unlisted Subfolder/collected` | `MusicArtist` |
+| `…/collected/A Collected Album (2024)` | `MusicAlbum`, parent the `MusicArtist` |
+
+The `collected` `MusicArtist` is in neither `/Artists` nor
+`/Artists/AlbumArtists`: both list `Unlisted Subfolder`, the name in the
+tags, and nothing named `collected`. The folder-derived artist exists only as
+a parent in the item tree.
+
+## 20. Only one disc-folder spelling was used — FIXED
+
+`AlbumStackingPrefixes` is `cd`, `digital media`, `disc`, `disk`, `vol`,
+`volume`, `part` and `act`, and `AlbumParser.IsMultiPart` matches a folder
+name by: collapsing every run of `-`, `.`, `(`, `)` and whitespace to one
+space; trimming the start; and then, for each prefix, requiring that the
+first space-separated word after it parse as an integer. So `CD1`, `cd 2`
+and `Vol. 1` (which becomes `Vol 1`) all match, and `Volume 1` matches by
+`volume` after failing `vol`. `Disc One` does not.
+
+What the rule decides is drastic. `ContainsMusic` walks the album's
+subfolders and **stops at the first one holding music that is not a disc
+folder** — it does not skip it. So one non-matching folder does not add a
+bonus album beside a good one; it means the parent is not an album at all,
+and *every* subfolder becomes an album of its own.
+
+**What shipped.** `Music/Disc Folder Spellings/`, ten albums of two
+one-track discs, every disc tagged with the same album name:
+
+| Album | Disc folders | Measured |
+| --- | --- | --- |
+| `CD Disc Folders` | `CD1`, `CD2` | one album |
+| `Lowercase Spaced Disc Folders` | `cd 1`, `cd 2` | one album |
+| `Disk Disc Folders` | `Disk 1`, `Disk 2` | one album |
+| `Vol Disc Folders` | `Vol. 1`, `Vol. 2` | one album |
+| `Volume Disc Folders` | `Volume 1`, `Volume 2` | one album |
+| `Part Disc Folders` | `Part 1`, `Part 2` | one album |
+| `Act Disc Folders` | `Act 1`, `Act 2` | one album |
+| `Digital Media Disc Folders` | `Digital Media 1`, `Digital Media 2` | one album |
+| `Spelled Out Disc Folders` | `Disc One`, `Disc Two` | **two** albums, one name |
+| `A Bonus Folder Splits The Set` | `Disc 1`, `Bonus` | **two** albums, one name — `Disc 1` included |
+
+`disc` itself is the existing `Two Discs`. `test_music.py` ports
+`IsMultiPart` and pins it against vectors, checks every prefix has a fixture,
+and checks no album or artist folder name reads as a disc (the artist
+resolver skips such a child); `verify` re-walks the folders with its own
+restatement.
+
+**Measured.** Exactly the table: each of the eight matching spellings is one
+`MusicAlbum` holding two plain `Folder`s, and each of the two controls is a
+plain `Folder` holding two `MusicAlbum`s of the same name — `Disc 1`
+included. Every disc's track has `ParentIndexNumber` 1 or 2 in disc order,
+in the split albums too; it comes from the `disc` tag, not the folder.
+
 ---
 
 ## Working on these

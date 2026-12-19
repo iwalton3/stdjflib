@@ -16,6 +16,7 @@ from __future__ import annotations
 import concurrent.futures as futures
 import dataclasses
 import json
+import math
 import os
 
 from . import artwork, config, ff, origin, recipes, strm
@@ -462,6 +463,230 @@ def check_books(manifest, report) -> int:
     return checked
 
 
+# --------------------------------------------------------------------------
+# Music
+# --------------------------------------------------------------------------
+
+# The server's rules for music folders, restated from Emby.Naming rather than
+# imported from the builder that laid the folders out. NamingOptions'
+# `ArtistSubfolders` and `AlbumStackingPrefixes`, verbatim.
+_ARTIST_SUBFOLDERS = frozenset((
+    "albums", "broadcasts", "bootlegs", "compilations", "dj-mixes", "eps",
+    "live", "mixtapes", "others", "remixes", "singles", "soundtracks",
+    "spokenwords", "streets"))
+_ALBUM_STACKING_PREFIXES = ("cd", "digital media", "disc", "disk", "vol",
+                            "volume", "part", "act")
+
+# The part of `AudioFileExtensions` this library ever writes. `.cue` is on the
+# server's list — which is why a folder holding nothing but a cue sheet is
+# music to it — and `.tta` is not.
+_AUDIO_EXTENSIONS = frozenset((
+    ".flac", ".mp3", ".opus", ".m4a", ".wav", ".aiff", ".wma", ".wv", ".ogg",
+    ".mka", ".cue", ".strm"))
+
+
+def is_multipart_folder(name: str) -> bool:
+    """`AlbumParser.IsMultiPart`: does this folder name read as one disc?
+
+    Runs of `-`, `.`, `(`, `)` and whitespace become one space; then, for
+    each prefix, the rest after it is trimmed and its first space-separated
+    word must parse as an integer. So `Vol. 1` is `Vol 1` and matches, `CD1`
+    matches with nothing between, and `Disc One` does not.
+    """
+    import re
+
+    text = re.sub(r"[-.()\s]+", " ", name).lstrip()
+    for prefix in _ALBUM_STACKING_PREFIXES:
+        if not text.lower().startswith(prefix):
+            continue
+        word = text[len(prefix):].strip().split(" ")[0]
+        # .NET int.TryParse with InvariantCulture: optional sign, digits.
+        if re.fullmatch(r"[+-]?\d+", word):
+            return True
+    return False
+
+
+def _has_audio(folder: str) -> bool:
+    try:
+        return any(os.path.splitext(n)[1].lower() in _AUDIO_EXTENSIONS
+                   for n in os.listdir(folder)
+                   if os.path.isfile(os.path.join(folder, n)))
+    except OSError:
+        return False
+
+
+def _subdirs(folder: str) -> list[str]:
+    try:
+        return sorted(n for n in os.listdir(folder)
+                      if os.path.isdir(os.path.join(folder, n)))
+    except OSError:
+        return []
+
+
+def _shape_problems(key: str, folder: str, shape: str) -> list[str]:
+    """Does this folder still have the shape its fixture depends on?"""
+    subs = _subdirs(folder)
+    with_music = [d for d in subs if _has_audio(os.path.join(folder, d))]
+    files = [n for n in os.listdir(folder)
+             if os.path.isfile(os.path.join(folder, n))]
+    audio = [n for n in files
+             if os.path.splitext(n)[1].lower() in _AUDIO_EXTENSIONS]
+    if shape == "discs":
+        if audio:
+            return [f"{key}: audio loose in a multi-disc album folder, so "
+                    f"its disc folders are never looked at"]
+        if not with_music:
+            return [f"{key}: no disc folders holding music"]
+        bad = [d for d in with_music if not is_multipart_folder(d)]
+        if bad:
+            return [f"{key}: {bad} is not a disc folder to the server, so "
+                    f"this album splits in two"]
+    elif shape == "split":
+        if not any(not is_multipart_folder(d) for d in with_music):
+            return [f"{key}: every subfolder reads as a disc, so the control "
+                    f"would resolve as one album and control nothing"]
+    elif shape == "artist-subfolders":
+        bad = [d for d in subs if d.lower() not in _ARTIST_SUBFOLDERS]
+        if bad or not subs:
+            return [f"{key}: {bad or 'nothing'} is not in ArtistSubfolders"]
+    elif shape == "unlisted-subfolder":
+        if not subs or any(d.lower() in _ARTIST_SUBFOLDERS for d in subs):
+            return [f"{key}: the control's subfolder is in ArtistSubfolders"]
+    elif shape == "one-file-with-cue":
+        cues = [n for n in audio if n.lower().endswith(".cue")]
+        rest = [n for n in audio if not n.lower().endswith(".cue")]
+        if len(cues) != 1 or len(rest) != 1:
+            return [f"{key}: expected one audio file and one cue sheet, "
+                    f"found {sorted(audio)}"]
+    elif shape == "cue-only":
+        if not audio or any(not n.lower().endswith(".cue") for n in audio):
+            return [f"{key}: expected a cue sheet and no audio, found "
+                    f"{sorted(audio)}"]
+    else:
+        return [f"{key}: unknown shape {shape!r}"]
+    return []
+
+
+def replaygain_value(tag: str | None) -> float | None:
+    """`AudioFileProber`'s reading of a REPLAYGAIN_*_GAIN value.
+
+    A trailing `dB` is removed in any case, the rest is parsed as an
+    invariant-culture float, and a non-finite result is thrown away.
+    """
+    if tag is None:
+        return None
+    text = tag.strip()
+    if text.lower().endswith("db"):
+        text = text[:-2].strip()
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def measure_loudness(path: str, cfg) -> float | None:
+    """Integrated loudness by ffmpeg's ebur128 filter, in LUFS."""
+    import re
+
+    try:
+        err = ff.run([cfg.ffmpeg, "-hide_banner", "-nostdin", "-i", path,
+                      "-map", "0:a:0", "-af", "ebur128=framelog=quiet",
+                      "-f", "null", "-"], timeout=120)
+    except (ff.FFmpegError, OSError):
+        return None
+    found = re.findall(r"I:\s+(-?[\d.]+) LUFS", err)
+    return float(found[-1]) if found else None
+
+
+# How far a re-measured tone may sit from where the tags assume it is. Lossy
+# MP3 and Opus move a pure tone by a tenth of a dB or two; ebur128 reports to
+# a tenth.
+LOUDNESS_TOLERANCE = 0.5
+REPLAYGAIN_REFERENCE_LUFS = -18.0
+
+
+def _check_track(item: dict, cfg) -> list[str]:
+    key, path, want = item["key"], item["path"], item["audio"]
+    if not os.path.exists(path):
+        return []    # reported as missing by the general pass
+    data = ff.probe(path, cfg.ffprobe)
+    streams = [s for s in data.get("streams", [])
+               if s.get("codec_type") == "audio"]
+    if not streams:
+        return [f"{key}: no audio stream ({path})"]
+    s = streams[0]
+    issues = []
+    if want.get("codec") and s.get("codec_name") != codec_of(want["codec"]):
+        issues.append(f"{key}: codec is {s.get('codec_name')}, expected "
+                      f"{codec_of(want['codec'])}")
+    if "sample_rate" in want and int(s.get("sample_rate") or 0) != want["sample_rate"]:
+        issues.append(f"{key}: {s.get('sample_rate')} Hz, expected "
+                      f"{want['sample_rate']}")
+    if "bits" in want:
+        got = int(s.get("bits_per_raw_sample") or 0) or int(
+            s.get("bits_per_sample") or 0)
+        if got != want["bits"]:
+            issues.append(f"{key}: {got}-bit, expected {want['bits']}")
+
+    tags = {}
+    tags.update(data.get("format", {}).get("tags", {}))
+    tags.update(s.get("tags", {}))
+    for name, value in (want.get("tags") or {}).items():
+        # The key exactly as spelled: the server looks it up case-sensitively.
+        if tags.get(name) != value:
+            issues.append(f"{key}: tag {name} is {tags.get(name)!r}, "
+                          f"expected {value!r}")
+    lowered = {k.lower() for k in tags}
+    for name in want.get("absent") or []:
+        if name.lower() in lowered:
+            issues.append(f"{key}: carries {name}, which this fixture exists "
+                          f"to leave out")
+
+    if "lufs" in want:
+        got = measure_loudness(path, cfg)
+        if got is None:
+            issues.append(f"{key}: ebur128 measured nothing")
+        elif abs(got - want["lufs"]) > LOUDNESS_TOLERANCE:
+            issues.append(f"{key}: measures {got} LUFS, expected "
+                          f"{want['lufs']} — its gain tags no longer level it")
+        else:
+            gain = replaygain_value(tags.get("REPLAYGAIN_TRACK_GAIN"))
+            if gain is not None and abs(got + gain - REPLAYGAIN_REFERENCE_LUFS) \
+                    > LOUDNESS_TOLERANCE:
+                issues.append(
+                    f"{key}: {got} LUFS with a {gain:+.2f} dB gain plays at "
+                    f"{got + gain:.1f}, not {REPLAYGAIN_REFERENCE_LUFS}")
+    return issues
+
+
+def check_music(cfg, manifest, report) -> int:
+    """Re-probe the music fixtures, and re-walk the folders whose layout is
+    the fixture.
+
+    A track is checked for what the build declared about it: codec, sample
+    rate, bit depth, the tags a parser has to find and the ones it must not,
+    and — for the levelled ReplayGain tones — the loudness, measured, so a
+    gain tag that no longer levels its track is caught here rather than by
+    ear. A folder is checked against the server's own folder rules, restated
+    above, because a renamed disc folder still resolves; it just resolves as
+    something else.
+    """
+    items = manifest.get("items", [])
+    tracks = [i for i in items if i.get("audio")]
+    checked = 0
+    with futures.ThreadPoolExecutor(cfg.workers) as pool:
+        for issues in pool.map(lambda i: _check_track(i, cfg), tracks):
+            checked += 1
+            report.problems.extend(issues)
+    for item in items:
+        if item.get("shape") and os.path.isdir(item["path"]):
+            checked += 1
+            report.problems.extend(
+                _shape_problems(item["key"], item["path"], item["shape"]))
+    return checked
+
+
 @dataclasses.dataclass
 class Report:
     """What a verify run found.
@@ -477,6 +702,7 @@ class Report:
     streams: int = 0
     books: int = 0
     box_sets: int = 0
+    music: int = 0
     problems: list = dataclasses.field(default_factory=list)
     notes: list = dataclasses.field(default_factory=list)
 
@@ -531,5 +757,6 @@ def run(cfg) -> Report:
     report.streams = check_streams(cfg.root, manifest, report)
     report.books = check_books(manifest, report)
     report.box_sets = check_box_sets(manifest, report)
+    report.music = check_music(cfg, manifest, report)
     report.files = checked
     return report
