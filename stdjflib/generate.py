@@ -712,8 +712,10 @@ def dovi_remux_command(rec: Recipe, spliced: str, base: str,
             "-strict", "unofficial"]
     muxer = muxer_for(rec.container)
     if muxer in ("mp4", "mov"):
-        # hvc1, not dvh1: the record alone has to say Dolby Vision, because a
-        # dvh1 tag would make Jellyfin call it Dolby Vision on its own.
+        # hvc1, not dvh1: the record alone has to say Dolby Vision. A dvh1
+        # tag sends Jellyfin into its Dolby Vision branch whatever the record
+        # says, and with no record there it reports the stream as SDR
+        # (measured, 13.0.0) — so the tag is a fixture of its own, not this.
         argv += ["-tag:v", "hvc1", "-movflags", "+faststart"]
     return argv + ["-f", muxer, out_path]
 
@@ -742,7 +744,8 @@ def _add_dolby_vision(rec: Recipe, base: str, out_path: str, workdir: str,
     # computes the record — its own stream dump prints "compatibility id: 2"
     # — and then neither muxer writes it, exit 0; ffmpeg 9.1 writes it. That
     # is why there is no 8.2 recipe. A file with RPUs and no record is not
-    # Dolby Vision to anything that reads containers, Jellyfin included.
+    # Dolby Vision to anything that reads containers: Jellyfin reports one as
+    # plain HDR10 (measured, 13.0.0).
     want = dovi.PROFILES[rec.video.dovi]
     got = dovi_record(ff.probe(out_path, cfg.ffprobe))
     if not got or (got.get("dv_profile"), got.get("dv_bl_signal_compatibility_id")) \

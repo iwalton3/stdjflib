@@ -1220,9 +1220,24 @@ Four things that look like tooling faults:
 - **The 8.x suffix is not in the RPU.** It is the record's compatibility id,
   derived from the base layer's tags (PQ → 1, HLG → 4, untagged → profile 5),
   and Jellyfin's `GetVideoColorRange` returns `DOVIInvalid` when tags and id
-  disagree. There is no 8.2: jellyfin-ffmpeg 7.1.1 computes the BT.709
+  disagree — measured on 13.0.0 with an 8.1 retagged BT.709. There is no 8.2: jellyfin-ffmpeg 7.1.1 computes the BT.709
   record and then neither muxer writes it, exit 0 (9.1 does). The build
   re-probes every DV file and refuses one without the expected record.
+
+**A `dvh1` tag without a record reads as SDR, not as Dolby Vision.** The tag
+alone sends `GetVideoColorRange` into its Dolby Vision branch, the missing
+profile falls to the `_ => SDR` arm, and a PQ stream comes back `VideoRange`
+SDR — measured on a source build of master `4ed6ac128a` (reports 13.0.0). That
+is why the MP4 is `hvc1` and the record is the only thing that says DV.
+
+**No DV file direct-plays to a client that does not name its range type,
+and the fallback is a remux.** `ConditionProcessor` does not let
+`DOVIWithHDR10` satisfy `HDR10`, so 8.1 and 8.4 are refused with
+`VideoRangeTypeNotSupported`; `EncodingHelper` then copies the video, RPUs
+and all — 8.4 even to a client that listed only `SDR|HDR10`. Profile 5 is
+re-encoded through `tonemapx` to SDR for any client without `DOVI`, and
+software tone mapping ignores `EnableTonemapping`. Measured, same build;
+§31 has the table.
 
 Profile 10 (AV1) is not done: the RPU would have to be wrapped in a T.35
 metadata OBU rather than a NAL. `docs/COVERAGE_GAPS.md` §31 has the rest.

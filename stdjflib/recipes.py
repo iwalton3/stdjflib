@@ -552,10 +552,10 @@ def _subtitles() -> list[Recipe]:
 # --------------------------------------------------------------------------
 
 # Which `VideoRangeType` Jellyfin derives from each profile's configuration
-# record — `MediaStream.GetVideoColorRange`, read from source and not yet
-# measured against a running server. 8.x is decided by the record's
+# record — `MediaStream.GetVideoColorRange`, measured on a source build of
+# master `4ed6ac128a` (reports 13.0.0). 8.x is decided by the record's
 # compatibility id *and* the base layer's tags agreeing: an 8.1 record on a
-# stream not tagged PQ/BT.2020 comes back `DOVIInvalid`.
+# stream retagged BT.709 comes back `DOVIInvalid`, also measured.
 DOVI_RANGE_TYPES = {
     "8.1": "DOVIWithHDR10",
     "8.4": "DOVIWithHLG",
@@ -582,8 +582,9 @@ def _dolby_vision() -> list[Recipe]:
             key="h-dovi-p81", title="Dolby Vision 8.1 (HDR10 base)",
             notes="Dolby Vision profile 8.1: an HDR10 base layer, with mastering "
                   "metadata, plus one RPU per frame and a configuration record. "
-                  "A client without Dolby Vision should play the HDR10 layer; "
-                  "Jellyfin reports DOVIWithHDR10. The RPU is an identity "
+                  "Jellyfin reports DOVIWithHDR10 and will not direct-play it to "
+                  "a client that lists only HDR10; it remuxes instead, copying "
+                  "the video with the RPUs still in it. The RPU is an identity "
                   "reshaping, so the picture is the same either way — this "
                   "tests the signalling, not the tone mapping.",
             video=video("8.1"), **common,
@@ -600,8 +601,9 @@ def _dolby_vision() -> list[Recipe]:
         Recipe(
             key="h-dovi-p84", title="Dolby Vision 8.4 (HLG base)",
             notes="Dolby Vision profile 8.4, the HLG-compatible one phones record. "
-                  "Jellyfin reports DOVIWithHLG; a client without Dolby Vision "
-                  "should fall back to plain HLG.",
+                  "Jellyfin reports DOVIWithHLG and, for a client without Dolby "
+                  "Vision, remuxes rather than direct-plays it, copying the video "
+                  "even when the client did not list HLG.",
             video=video("8.4"), tier="standard", **common,
         ),
         Recipe(
@@ -610,8 +612,9 @@ def _dolby_vision() -> list[Recipe]:
                   "nothing to fall back to and Jellyfin reports plain DOVI. A real "
                   "one is IPTPQc2 and looks green and purple without a Dolby "
                   "Vision decoder; this one's base layer is ordinary full-range "
-                  "YCbCr, so it looks right — what it tests is that a client "
-                  "without Dolby Vision transcodes it rather than direct-playing.",
+                  "YCbCr, so it looks right. Jellyfin reports DOVI, and for a "
+                  "client without Dolby Vision re-encodes it through tonemapx to "
+                  "SDR, even one that accepts HDR10 and HLG.",
             video=video("5"), tier="standard", **common,
         ),
     ]

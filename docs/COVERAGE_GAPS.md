@@ -753,12 +753,12 @@ reachable. `dovi.py` writes the RPU (static metadata, identity polynomial
 reshaping, no NLQ, L1 and L6), splices one into every access unit, and
 ffmpeg's `dovi_rpu` bsf writes the record on a stream-copy remux.
 
-| Fixture | record (profile, compat) | base tags | `VideoRangeType` (read from source) |
-| --- | --- | --- | --- |
-| `h-dovi-p81` (mkv, minimal) | 8, 1 | bt2020 / smpte2084 | `DOVIWithHDR10` |
-| `h-dovi-p81-mp4` (hvc1) | 8, 1 | bt2020 / smpte2084 | `DOVIWithHDR10` |
-| `h-dovi-p84` | 8, 4 | bt2020 / arib-std-b67 | `DOVIWithHLG` |
-| `h-dovi-p5` | 5, 0 | untagged, full range | `DOVI` |
+| Fixture | record (profile, compat) | base tags | `VideoRangeType` | `VideoDoViTitle` |
+| --- | --- | --- | --- | --- |
+| `h-dovi-p81` (mkv, minimal) | 8, 1 | bt2020 / smpte2084 | `DOVIWithHDR10` | Dolby Vision Profile 8.1 (HDR10) |
+| `h-dovi-p81-mp4` (hvc1) | 8, 1 | bt2020 / smpte2084 | `DOVIWithHDR10` | Dolby Vision Profile 8.1 (HDR10) |
+| `h-dovi-p84` | 8, 4 | bt2020 / arib-std-b67 | `DOVIWithHLG` | Dolby Vision Profile 8.4 (HLG) |
+| `h-dovi-p5` | 5, 0 | untagged, full range | `DOVI` | Dolby Vision Profile 5 |
 
 Measured with ffprobe (jellyfin-ffmpeg 7.1.1 and ffmpeg 9.1): every file
 carries `DOVI configuration record` with `rpu_present_flag=1`,
@@ -767,13 +767,72 @@ carries `Dolby Vision RPU Data` and `Dolby Vision Metadata`; the hand-written
 RPU parses with `-err_detect crccheck+explode`. `verify` checks the record,
 the tags and the first frame's side data.
 
-**Not measured:** what 12.0 reports. `ProbeResultNormalizer` copies the
-record onto the stream and `MediaStream.GetVideoColorRange` maps it as in the
-table, but no server has scanned these yet. Nor has any of them been played
-on a Dolby Vision display — the reshaping is the identity, so the picture is
-the base layer either way, and what these test is the signalling: range
-badges, direct-play decisions, and the transcode a client without DV should
-ask for on profile 5.
+Measured on a source build of master `4ed6ac128a` (reports 13.0.0), with
+jellyfin-ffmpeg 7.1.1 and the server's default encoding options
+(`EnableTonemapping` false, no hardware acceleration). All four scan as in
+the table, every one `VideoRange` HDR, `DvVersionMajor` 1, `DvLevel` 1,
+`RpuPresentFlag` 1, `BlPresentFlag` 1, `ElPresentFlag` 0, `Codec` hevc,
+`Profile` Main 10, 10-bit; `ColorTransfer`/`ColorPrimaries`/`ColorSpace` are
+the base tags above (all null on profile 5), and the MP4's `CodecTag` is
+`hvc1`. A file built from this branch alone ffprobes identically to the one
+built on the branch that merges every coverage PR.
+
+`PlaybackInfo` and the transcode it leads to, under a device profile with an
+HEVC `VideoRangeType` `EqualsAny` condition and an HLS transcoding profile of
+`hevc,h264`:
+
+| Profile allows | 8.1 (mkv and mp4) | 8.4 | 5 |
+| --- | --- | --- | --- |
+| `…\|DOVI\|DOVIWithHDR10\|DOVIWithHLG` | direct play | direct play | direct play |
+| `SDR\|HDR10\|HLG` | `VideoRangeTypeNotSupported`; video **copied** | `VideoRangeTypeNotSupported`; video **copied** | `VideoRangeTypeNotSupported`; libx265, tone-mapped to SDR |
+| `SDR\|HDR10` | `VideoRangeTypeNotSupported`; video **copied** | `VideoRangeTypeNotSupported`; video **copied** | `VideoRangeTypeNotSupported` |
+| `SDR` | `VideoRangeTypeNotSupported`; libx265, tone-mapped | `VideoRangeTypeNotSupported`; libx265, tone-mapped | `VideoRangeTypeNotSupported`; libx264, tone-mapped |
+
+So there is no fallback at the direct-play stage: `ConditionProcessor` does
+not treat `DOVIWithHDR10` as satisfying `HDR10` (it does exactly that for
+`HDR10Plus`), and every DV file is refused direct play by a profile that does
+not name its own range type. The fallback happens one step later, in
+`EncodingHelper`'s stream-copy check: the "transcode" is a remux, `-codec:v:0
+copy -tag:v:0 hvc1 -bsf:v hevc_mp4toannexb`, with no bitstream filter that
+strips the RPU, and the master playlist advertises the base layer with the
+DV one as a supplement — `VIDEO-RANGE=PQ, CODECS="hvc1.2.4.L93.B0",
+SUPPLEMENTAL-CODECS="dvh1.08.01/db1p"` for 8.1, `VIDEO-RANGE=HLG …
+"dvh1.08.01/db4h"` for 8.4. Two things in that are worth a client test:
+
+- **8.4 is copied to a client that did not list HLG.** Under `SDR|HDR10` the
+  copy check falls through to `ShouldRemoveDynamicHdrMetadata`, which has
+  nothing to remove, so the HLG stream goes out as-is.
+- **Profile 5 is always re-encoded and always to SDR**, even for a client
+  that accepts HDR10 and HLG, because there is no base layer to copy. The
+  ffmpeg command line (`FFmpeg.Transcode-*.log`) is
+  `-vf "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,scale=…,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p"`
+  — the untagged base is relabelled PQ/BT.2020 and run through
+  jellyfin-ffmpeg's `tonemapx`, which applies the RPU's reshaping. Software
+  tone mapping is **not** gated by `EnableTonemapping`
+  (`IsSwTonemapAvailable` never reads it): it was off for every one of these.
+  The same filter chain, with `color_trc=arib-std-b67` for 8.4, is what an
+  `SDR`-only profile gets on 8.x.
+
+Forced to transcode with `DOVI` in the list, the remux keeps Dolby Vision:
+profile 5 goes out `-tag:v:0 dvh1 -strict -2` under a `dvh1.05.01` variant,
+8.1 `-tag:v:0 hvc1 -strict -2`.
+
+Three more measured on the same build, from files remuxed out of these
+fixtures and not shipped:
+
+- an 8.1 record on a stream retagged BT.709 comes back **`DOVIInvalid`**,
+  `VideoRange` SDR, with the `VideoDoViTitle` still "Profile 8.1 (HDR10)";
+- the same stream in MP4 **without** the record (the `-strict unofficial`
+  trap above) comes back plain `HDR10` — the RPUs alone are invisible;
+- an MP4 tagged **`dvh1` with no record** comes back `VideoRange` **SDR**,
+  `VideoRangeType` **SDR**, PQ transfer and all — the tag sends
+  `GetVideoColorRange` into its Dolby Vision branch, the missing profile
+  lands on the `_ => SDR` arm, and the HDR10 base is lost with it. A plain
+  HDR10 stream tagged `dvh1` does the same.
+
+Not measured: playback on a Dolby Vision display. The reshaping is the
+identity, so the picture is the base layer either way, and what these test is
+the signalling above.
 
 **Still missing:**
 
@@ -782,9 +841,12 @@ ask for on profile 5.
   Not shipped while one supported ffmpeg cannot make it.
 - **10** (AV1): the RPU goes in an ITU-T T.35 metadata OBU, not a NAL. The
   bsf handles AV1, so it is the splice that is missing.
-- **7** (dual layer, enhancement layer) and **`DOVIInvalid`** (a record whose
-  id disagrees with the tags): the bsf derives the id from the tags, so a
-  mismatch would need the record written another way.
+- **7** (dual layer, enhancement layer): the bsf writes no enhancement
+  layer.
+- **`DOVIInvalid`** (a record whose id disagrees with the tags): the bsf
+  derives the id from the tags, so the build cannot make one. Retagging a
+  finished 8.1 with `hevc_metadata` on a stream copy does, and the server
+  reports it as above; it is not shipped.
 - **HDR10+ alongside DV** (`DOVIWithHDR10Plus`): needs an HDR10+ SEI the
   pipeline has no source for.
 
