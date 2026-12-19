@@ -1141,7 +1141,7 @@ hearing-impaired flag, so `.hi.srt` is **Hindi**; and a special case turns
 Hindi into the flag when another language follows it, which is why
 `.eng.hi.srt` works — and why `.eng.hin.srt` comes out as English SDH too.
 `docs/COVERAGE_GAPS.md` §12 has the full table, read from the server's source
-and not yet measured against a running one. Where this library writes the
+and confirmed row by row against a running one. Where this library writes the
 flag on its own account it spells it `sdh`, the one spelling no language can
 claim.
 
@@ -1149,7 +1149,10 @@ claim.
 lists and nothing else wrote: SubStation Alpha v4 (`.ssa`, with a cue whose
 alignment is top centre in SSA and middle right if misread as ASS), SAMI
 (`.smi`) and MicroDVD (a text `.sub`, timed in frames, with no `.idx` beside
-it — VobSub's extension, and not VobSub).
+it — VobSub's extension, and not VobSub). Two of them fail on the server, on
+purpose: the MicroDVD track is fetched as a DVD subtitle and answers 400 in
+every text format, so it can only be burned in. The SAMI track serves fine as
+text and is the one that cannot be burned in. §13 has the measurements.
 
 ## Reproducibility
 

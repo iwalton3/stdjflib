@@ -377,7 +377,8 @@ def _containers() -> list[Recipe]:
 # `Emby.Naming/ExternalFiles/ExternalPathParser.cs` makes of them -- language,
 # forced, default, hearing impaired, title -- then why the row is here.
 #
-# The expectations are read from source (`4ed6ac128a`), not measured. Three
+# The expectations were read from source (`4ed6ac128a`) and every row was then
+# measured against a source build of that commit, `COVERAGE_GAPS.md` §12. Three
 # rules produce every surprise in the table, and `tests/test_subs.py` restates
 # the parser to hold each row to them:
 #
@@ -556,7 +557,11 @@ def _subtitles() -> list[Recipe]:
                   "(.ssa, whose alignment numbers mean something different "
                   "from ASS's -- one cue belongs at the top centre), SAMI "
                   "(.smi) and MicroDVD (.sub, timed in frames, and sharing its "
-                  "extension with VobSub -- there is no .idx beside it).",
+                  "extension with VobSub -- there is no .idx beside it). "
+                  "The MicroDVD track is read as a DVD subtitle when "
+                  "fetched and fails in every text format, so it can only "
+                  "be burned in. The SAMI track serves as text and fails "
+                  "when burned in.",
             subs=(
                 Sub(codec="ssa", lang="eng", title="SSA", external=True),
                 Sub(codec="sami", lang="fra", title="SAMI", external=True),

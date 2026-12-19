@@ -1062,12 +1062,24 @@ keyed on the *language*, `Movie.eng.hin.srt` is read as English SDH as well.
 A second language anywhere else becomes the title. `generate.sidecar_name`
 therefore spells the flag `sdh`, which no language claims, and `s-flags`
 spells every other way on purpose; `recipes.SUBTITLE_FLAG_CASES` is the table
-and `tests/test_subs.py:parse_flags` restates the parser to hold it. Read
-from source at `4ed6ac128a`, **not yet measured** — `docs/COVERAGE_GAPS.md`
-§12 lists what to measure. Next to it, §13: an `.ssa` sidecar probes as
-`ass`, because ffmpeg has one demuxer for both — so a codec test for `"ssa"`
-never matches that sidecar, and only the paths keyed on the file extension
-(`SubtitleEncoder` picks its parser that way) know it is SSA.
+and `tests/test_subs.py:parse_flags` restates the parser to hold it.
+Measured on a source build of master `4ed6ac128a` (reports 13.0.0): every
+row comes back as the table says, `docs/COVERAGE_GAPS.md` §12.
+
+**A text `.sub` is probed as MicroDVD and delivered as a DVD subtitle, so it
+never arrives.** `SubtitleEditParser` is keyed on the file extension, and
+for `sub` the only format it tries is SubtitleEdit's `DVDSubtitle`, which
+finds no cues and reports no errors. The request throws `Unsupported
+format: sub` and answers 400 for `Stream.srt`, `.vtt` and `.ass` alike,
+while `PlaybackInfo` still offers the track as `External` with that URL.
+Burn-in is the only route that works. Measured, along with its two
+neighbours in §13: an `.ssa` probes as `ass` (one ffmpeg demuxer), is
+passed through byte for byte as `Stream.ass`, and loses its top position
+only when a client asks for SRT/VTT by hand. And a SAMI file with the
+usual `&nbsp;` clear cues serves fine as text but cannot be **burned in**,
+because ffmpeg's `subtitles=` filter fails on the clears. Do not "fix"
+either fixture to make the server look better — each failure is what it
+exists to show.
 
 **In a photos library, a filename decides whether an image is an item.**
 `PhotoResolver` drops an image two ways, both silently and both by prefix.

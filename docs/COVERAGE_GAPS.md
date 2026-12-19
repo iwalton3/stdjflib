@@ -745,10 +745,10 @@ value survives only where no provider spoke.
 # Subtitles
 
 Raised 2026-12-19 from a read of `../jellyfin` at `4ed6ac128a` for what the
-server supports and this library did not reach. Everything below was **read
-from source and has not yet been measured on a running server**; each section
-ends with the measurement still owed, and when it is taken the result goes in
-here and, where it surprises, in CLAUDE.md.
+server supports and this library did not reach, then measured on a source
+build of master `4ed6ac128a` (reports 13.0.0) with jellyfin-ffmpeg 7.1.1
+after a fresh scan. Each section ends with what was measured. Nothing here
+was measured on 10.11.
 
 ## 12. No sidecar said "hearing impaired", and none was spelled wrongly — FIXED
 
@@ -832,14 +832,29 @@ that stores all three), re-probes every text sidecar, and reports any
 subtitle file beside a recipe's video that the recipe does not name — a
 leftover sidecar would be one more stream, and here one more row.
 
-**Still to measure** on 12.0 after `serve --fresh`:
-`GET /Items/{id}/PlaybackInfo` for `Subtitle Flags`, and for each of the
-fourteen subtitle `MediaStreams` its `Language`, `IsForced`, `IsDefault`,
-`IsHearingImpaired` and `Title`, against the table above; the embedded
-track's `IsHearingImpaired`; and whether `DisplayTitle` carries the localized
-"Hearing Impaired" suffix `ProbeResultNormalizer` and `MediaStream` build. On
-10.11 the same, because the Hindi special case is recent enough to check for
-(`git log -S 'collides with a hearing impaired flag'`).
+**Measured**, `POST /Items/{id}/PlaybackInfo` and a single-item `GET` after a
+fresh scan: all thirteen sidecar rows come back exactly as the table says —
+`Language`, `IsForced`, `IsDefault`, `IsHearingImpaired` and `Title` on every
+one, including `.hi.srt` as Hindi with no flag, `.eng.hin.srt` as English
+hearing impaired, `.hin.eng.srt` as English titled `hin`, and
+`Enforced Silence` as a forced track with `Title` null. The embedded track
+comes back `IsHearingImpaired: true` with its own title kept. `DisplayTitle`
+carries the flag as a word, in the order language, Hearing Impaired,
+Default, Forced, codec, External — `English - Hearing Impaired - Default -
+Forced - SUBRIP - External` for the last row, `English SDH (embedded) -
+Hearing Impaired - SUBRIP` for the embedded one, and a title goes first:
+`hin - English - SUBRIP - External`. The words are the localized strings
+(`LocalizedHearingImpaired` and friends are on the stream too); only English
+was measured.
+
+The parser cases `TestFlagParser` restates and no fixture ships were
+measured the same way, on a throwaway copy with eight more sidecars:
+`.eng.unforced` forced, `.eng.defaulted` default (both Contains), `.eng.sdhx`
+titled `sdhx` with no flag (Equals), `.ENG.SDH.Forced` English, forced and
+hearing impaired (case ignored), `.eng.Directors.Cut` titled
+`Directors.Cut`, `.fra.eng` English titled `fra`, `.xyz.hi` **Hindi** titled
+`xyz`, and `.xyz.sdh` no language, hearing impaired, titled `xyz`. Every one
+is what `parse_flags` says. Not measured on 10.11.
 
 ## 13. Three text sidecar formats the server lists were absent — FIXED
 
@@ -872,13 +887,18 @@ passed over because hand-writing gives the fixture its point:
 * **`.smi`**: SAMI, timed in milliseconds, each cue cleared by an `&nbsp;`
   SYNC the way real encoders write it. ffmpeg has no SAMI encoder. Its
   decoder logs `Error decoding subtitles: Operation not permitted` for the
-  empty clear cues (jellyfin-ffmpeg 7.1.1 and ffmpeg 9.1 both), exits 0 and
-  produces the right seven cues — so a server log with that line in it is
-  this fixture working, not failing. Leaving the clears out silences it and
-  stretches every cue to the start of the next.
+  empty clear cues (jellyfin-ffmpeg 7.1.1 and ffmpeg 9.1 both). Converting
+  the file to another subtitle format it shrugs that off, exits 0 and
+  produces the right seven cues. **Burning it in, it does not**: the
+  `subtitles=` filter logs the same line seven times, then `Error
+  initializing filters`, and ffmpeg exits 255 — so the server cannot burn
+  this track in (measured below). Leaving the clears out makes the burn-in
+  work and stretches every cue to the start of the next, which is why they
+  stay: real SAMI files carry them, and the failure is the fixture.
 * **`.sub`**: MicroDVD, timed in **frames** at the video's rate, declared on
   the `{1}{1}24.000` first line, `|` between lines. No `.idx` beside it, so
-  the server must probe it rather than pair it. ffprobe says `microdvd`.
+  the server probes it rather than pairing it, and ffprobe says `microdvd`.
+  Probing is the only place the server gets that right (measured below).
 
 All three are sidecars of `Test Media/Subtitles/Text Sidecar Formats
 (2020).mkv` (`s-text-formats`, minimal tier) in three languages, and `verify`
@@ -887,13 +907,54 @@ re-probes each one for its codec (`ass`, `sami`, `microdvd`).
 mux — ffmpeg can encode neither SAMI nor MicroDVD, and SSA in Matroska is
 stored as ASS.
 
-**Still to measure** on 12.0: the three streams' `Codec` and `Language` in
-`PlaybackInfo` (the `.ssa` is expected to say `ass`); what
-`/Videos/{id}/{source}/Subtitles/{index}/Stream.{format}` returns for each —
-whether SubtitleEdit parses `.ssa`, `.smi` and `.sub` by extension or the
-ffmpeg conversion runs, and in particular that the `.sub` is parsed as
-MicroDVD and never treated as VobSub; and whether the SSA top cue survives
-the conversion to a client's format at the top.
+**Measured.** `PlaybackInfo` gives `Codec`/`Language` `ass`/`eng` for the
+`.ssa`, `sami`/`fra` for the `.smi` and `microdvd`/`deu` for the `.sub`. Each
+was then fetched as `/Videos/{id}/{source}/Subtitles/{index}/0/Stream.{srt,vtt,ass}`,
+with `SubtitleEditParser` logging at Debug, and burned in through an HLS
+transcode whose ffmpeg command line and output frames were read back. No
+external fetch ran ffmpeg. SubtitleEdit claims all three extensions, so the
+ffmpeg-to-SRT fallback is never reached.
+
+| Sidecar | `Stream.srt` / `.vtt` | `Stream.ass` | Burned in |
+| --- | --- | --- | --- |
+| `.ssa` | 200, SubtitleEdit's "Sub Station Alpha" parser, seven cues; the top cue's position is **dropped** (no `{\an8}`, no VTT `line:`) | 200, the file **byte for byte** — SSA v4 with `Alignment` 6, not converted to ASS | top centre, yellow, bold, as SSA means it |
+| `.smi` | 200, SubtitleEdit's "SAMI" parser, seven cues with the clears' end times | 200, converted to ASS v4+ | **fails**: `Error initializing filters`, the first HLS segment is HTTP 400 |
+| `.sub` | **400**, `Unsupported format: sub` | **400** | works, cue 1 on screen at 2 s |
+
+**The `.sub` is read as a DVD subtitle when it is delivered.** For a `.sub`,
+`SubtitleEditParser` tries exactly one format, SubtitleEdit's
+**`DVDSubtitle`**, the binary DVD/VobSub reader. It reports no errors and
+no cues, the loop stops on "no errors", and the empty result throws. The
+same failure occurs with the `{1}{1}24.000` line removed and with CRLF line
+endings, so it is not this file's spelling. The scan says `microdvd` and
+the delivery path never asks. Worse, `PlaybackInfo` with a profile offering
+external SRT/VTT gives this track `DeliveryMethod: External` and a
+`Stream.srt` `DeliveryUrl` — a URL the same server answers with 400. Only
+burn-in reaches a screen, because it hands the file to ffmpeg's
+`subtitles=` filter, which reads MicroDVD.
+
+**The SSA top cue survives every route the server offers on its own.**
+`MediaStream.SupportsSubtitleConversionTo` refuses any conversion *from*
+`ass` or `ssa`. Measured: a profile with only external SRT/VTT gets this
+track as `Encode`, and the burn-in puts it at the top. A profile with
+external ASS gets `External` and the untouched SSA v4 file, so whether the
+cue lands at the top is then the client's renderer's call, which needs a
+client to measure. Only a client that asks for `Stream.srt` or `Stream.vtt`
+by hand gets the cue moved to the bottom.
+
+**SAMI cannot be burned in.** As above: an external fetch works, and a
+profile with external SRT gets `External`. With no subtitle profile the
+server picks `Encode`, ffmpeg's `subtitles=` filter fails on the `&nbsp;`
+clears, and playback fails. The same file without the clears burns in fine
+on the same jellyfin-ffmpeg. The server log never shows the decoder's
+complaint at scan time; it appears only in the transcode's own log.
+
+Two things noticed in passing, outside this fixture's subject:
+`PlaybackInfo` with `SubtitleStreamIndex` 1 or 2 in the body and no
+subtitle profile came back with `SubtitleStreamIndex=0` in its
+`TranscodingUrl`, so the burn-ins above were requested with the index set
+in that URL by hand. And `.sub` handling was measured only on a `.sub` with
+no `.idx` beside it.
 
 ---
 

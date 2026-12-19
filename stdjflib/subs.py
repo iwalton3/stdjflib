@@ -205,9 +205,10 @@ def _html(text: str) -> str:
             .replace(">", "&gt;").replace("\n", "<br>"))
 
 
-# SAMI's language lives in a CSS class, and nothing on the server reads it --
-# the language comes from the filename like every other sidecar -- but a
-# SAMI file with no class is not one any real encoder writes.
+# SAMI's language lives in a CSS class. The server's `Language` agrees with the
+# filename's (`fra`, measured), but the class says French too, so this file
+# cannot tell whether the class is read. It is written because a SAMI file
+# with no class is not one any real encoder writes.
 _SAMI_CLASS = {"eng": ("ENUSCC", "en-US"), "fra": ("FRFRCC", "fr-FR"),
                "deu": ("DEDECC", "de-DE")}
 
@@ -218,6 +219,8 @@ def sami(duration: int, script: str, lang: str, label: str,
 
     Each cue is cleared by an `&nbsp;` SYNC rather than by the next one,
     because without it a cue stays up across the gap until the next starts.
+    Those clears are also what makes ffmpeg's `subtitles=` filter fail, so
+    the server cannot burn this file in. Keep them: real SAMI has them.
     """
     cls, code = _SAMI_CLASS.get(lang, ("ENUSCC", "en-US"))
     out = ["<SAMI>", "<HEAD>", f"<TITLE>{_html(label)}</TITLE>",
