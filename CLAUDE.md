@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (551 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -436,6 +436,48 @@ fixture here can reach it, because every track in `Music/` is under
 `MinResumeDurationSeconds` and would be zeroed by the video arm first. And
 "cannot be marked played" means *by playback*: `POST /UserPlayedItems` sets
 `Played` on the 240 s `.m4b` perfectly well.
+
+**Music has five rules of its own, all read from source and none measured
+yet** — `docs/COVERAGE_GAPS.md` §16–§20 has the code and the list of what to
+measure. Until that table is filled in, treat each as a prediction:
+
+- **A `.cue` is always skipped, and a lone one makes an empty album.**
+  `AudioResolver.Resolve` returns null for every `.cue` whatever is beside
+  it, and nothing else in the server reads a cue sheet or a `CUESHEET` tag,
+  so a one-file rip is one long track. But `.cue` is on
+  `AudioFileExtensions`, which is what `MusicAlbumResolver.ContainsMusic`
+  asks — so a folder holding nothing but a cue sheet is a `MusicAlbum` with
+  no tracks, not nothing.
+- **ReplayGain is two upper-case keys, and the album's is first-writer.**
+  `REPLAYGAIN_TRACK_GAIN` and `REPLAYGAIN_ALBUM_GAIN`, looked up
+  case-sensitively; a trailing `dB` is stripped in any case and a value that
+  is not finite is dropped silently. The album gain is copied from a track
+  only while the album has none, so the first track probed decides it.
+  **No R128 tag is read at all**, so an Opus file tagged the Opus way has no
+  gain. `DtoService` prefers `-18 - LUFS` over the tag, and
+  `AudioNormalizationTask` only computes `LUFS` where neither exists, so it
+  fills gaps rather than overwriting tags. The levelled album's gains are
+  arithmetic on the tone's amplitude (`libraries.tone_loudness`), and
+  `verify` measures them with `ebur128` rather than trusting the arithmetic.
+- **`ArtistSubfolders` works in one resolver and is dead in the other.**
+  `MusicArtistResolver` takes a folder for an artist when a child is named
+  `albums`, `singles`, `eps`, `live` and so on — that is what makes
+  `Artist/albums/X/` an artist rather than making `albums/` one.
+  `MusicAlbumResolver`'s matching check compares the *whole parent path*
+  with the bare name and can never be true; `albums/` escapes being an album
+  only because it holds folders and not tracks.
+- **One subfolder that is not a disc folder splits the whole album.**
+  `ContainsMusic` stops at the first music-holding subfolder that fails
+  `AlbumParser.IsMultiPart`, so the parent is not an album and every
+  subfolder becomes one — `Disc 1` and `Bonus` are two albums, not one album
+  and a bonus. `IsMultiPart` collapses `-.()` and whitespace, then needs an
+  integer as the first word after a prefix: `Vol. 1` and `CD1` match, `Disc
+  One` does not. The artist resolver also *skips* a child that matches, so an
+  album folder must never read as a disc; `test_music.py` checks every one.
+- **ffmpeg's FLAC encoder writes 24-bit from a float source unless told
+  otherwise.** The original albums are 24/44.1 for that reason; every
+  sample-rate fixture names its `-sample_fmt`, and `verify` re-probes the
+  bit depth, because the file name saying 16-bit proves nothing.
 
 **A collection is not an NFO and not the Kodi dialect.** `collection.xml` is
 read by `BoxSetXmlParser`, which subclasses `BaseItemXmlParser` — the older
@@ -1190,6 +1232,8 @@ Points that were not obvious:
   and unlike VobSub the format is not worth hand-writing for one test case.
   VobSub reaches the same burn-in code path in Jellyfin.
 - **Dolby Vision.** No encoder exists outside licensed tooling.
+- **DSD (`.dsf`) and Monkey's Audio (`.ape`).** ffmpeg decodes both and
+  encodes neither; both are on the server's audio extension list.
 - **Checksums in the catalog.** Sizes are recorded for estimating a build, but
   completeness is checked against the `Content-Length` of the actual request.
   Treating a recorded size as a checksum makes the tool fail whenever a mirror

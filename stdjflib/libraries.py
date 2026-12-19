@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import concurrent.futures as futures
 import dataclasses
+import math
 import os
 
 from . import (artwork, boxsets, catalog, config, ff, generate, nfo, origin,
@@ -1521,10 +1522,371 @@ ALBUMS = [
              "so a track's media source stays the .strm on disk — protocol "
              "File, IsRemote false. Measured on 12.0: this resolves and does "
              "not play, and a client is handed a text file to open."},
+
+    # ---- ReplayGain ------------------------------------------------------
+    # Every track is one 440 Hz tone at a known peak level, and its tags say
+    # how far to move it to reach REPLAYGAIN_REFERENCE_LUFS. Applied, the
+    # album plays level; ignored, it steps down 6 dB a track and back up,
+    # which nobody can miss. The titles say which spelling each track tests.
+    {"key": "rg-flac", "artist": "Loudness Lab",
+     "album": "ReplayGain Levelled", "year": 2024, "codec": "flac",
+     "ext": "flac", "art": "folder", "seconds": 10,
+     "track_list": [
+         {"title": "Gain With A dB Suffix", "level": -3, "gain": "{:.2f} dB"},
+         {"title": "Gain Without A Unit", "level": -9, "gain": "{:.2f}"},
+         {"title": "Gain With A Lowercase db", "level": -15,
+          "gain": "{:.2f} db"},
+         {"title": "Positive Gain With A Plus Sign", "level": -21,
+          "gain": "{:+.2f} dB"},
+         {"title": "Garbage Gain Is Discarded", "level": -12,
+          "gain": "NaN dB"},
+         {"title": "No ReplayGain Tags", "level": -6, "gain": None},
+     ],
+     "note": "ReplayGain in Vorbis comments. Six tones at six levels, tagged "
+             "so that applying REPLAYGAIN_TRACK_GAIN makes them equally loud. "
+             "Five spellings of the value; the server strips a trailing dB in "
+             "either case and discards anything that is not a finite number, "
+             "so track five comes back with no gain at all and track six was "
+             "never given one."},
+    {"key": "rg-mp3", "artist": "Loudness Lab",
+     "album": "Album Gain Disagrees", "year": 2024, "codec": "libmp3lame",
+     "ext": "mp3", "art": "folder", "seconds": 10,
+     "track_list": [
+         {"title": "Album Gain Says -6", "level": -3, "gain": "{:.2f} dB",
+          "album_gain": "-6.00 dB"},
+         {"title": "Album Gain Says -12", "level": -9, "gain": "{:.2f} dB",
+          "album_gain": "-12.00 dB"},
+         {"title": "Album Gain Says -12 Again", "level": -15,
+          "gain": "{:.2f} dB", "album_gain": "-12.00 dB"},
+     ],
+     "note": "ReplayGain in ID3v2 TXXX frames, and three tracks that do not "
+             "agree on the album's gain. AudioFileProber sets the album's "
+             "NormalizationGain from a track only while the album has none, "
+             "so whichever track is probed first decides it for all three."},
+    {"key": "r128-opus", "artist": "Loudness Lab",
+     "album": "R128 Tags Only", "year": 2024, "codec": "libopus",
+     "ext": "opus", "art": "folder", "seconds": 10,
+     "track_list": [
+         {"title": "R128 Track Gain Only", "level": -3, "r128": True},
+         {"title": "R128 Track Gain Only, Quieter", "level": -15,
+          "r128": True},
+     ],
+     "note": "Opus carrying R128_TRACK_GAIN and R128_ALBUM_GAIN, the Opus "
+             "spelling of the same idea, and no REPLAYGAIN_* at all. Nothing "
+             "in the server reads an R128 tag, so these come back with no "
+             "gain from their tags."},
+
+    # ---- Sample rate and bit depth ---------------------------------------
+    {"key": "hires-16-44", "artist": "Sample Rates",
+     "album": "Red Book 16-bit 44.1 kHz", "year": 2024, "codec": "flac",
+     "ext": "flac", "tracks": 2, "art": "folder", "seconds": 10,
+     "sample_rate": 44100, "sample_fmt": "s16", "bits": 16,
+     "note": "The CD baseline the hi-res albums are compared against."},
+    {"key": "hires-flac-24-96", "artist": "Sample Rates",
+     "album": "FLAC 24-bit 96 kHz", "year": 2024, "codec": "flac",
+     "ext": "flac", "tracks": 2, "art": "folder", "seconds": 10,
+     "sample_rate": 96000, "sample_fmt": "s32", "bits": 24,
+     "note": "24/96 FLAC. A device profile capped at 48 kHz or 16 bits "
+             "transcodes it for AudioSampleRateNotSupported or "
+             "AudioBitDepthNotSupported."},
+    {"key": "hires-flac-24-192", "artist": "Sample Rates",
+     "album": "FLAC 24-bit 192 kHz", "year": 2024, "codec": "flac",
+     "ext": "flac", "tracks": 2, "art": "folder", "seconds": 10,
+     "sample_rate": 192000, "sample_fmt": "s32", "bits": 24,
+     "tier": "standard",
+     "note": "24/192 FLAC, the largest rate most hardware accepts. Standard "
+             "tier only: it is the one file here measured in megabytes per "
+             "second."},
+    {"key": "hires-alac-24-96", "artist": "Sample Rates",
+     "album": "ALAC 24-bit 96 kHz", "year": 2024, "codec": "alac",
+     "ext": "m4a", "tracks": 2, "art": "folder", "seconds": 10,
+     "sample_rate": 96000, "sample_fmt": "s32p", "bits": 24,
+     "note": "24/96 Apple Lossless in MP4."},
+    {"key": "hires-wav-f32-96", "artist": "Sample Rates",
+     "album": "Float WAV 32-bit 96 kHz", "year": 2024, "codec": "pcm_f32le",
+     "ext": "wav", "tracks": 2, "art": "folder", "seconds": 10,
+     "sample_rate": 96000, "sample_fmt": "flt", "bits": 32,
+     "note": "32-bit floating-point PCM at 96 kHz: a bit depth no integer "
+             "decoder path expects, in a container with almost no tags."},
+
+    # ---- Every container a music library lists ---------------------------
+    {"key": "containers", "artist": "Container Shelf",
+     "album": "Every Container", "year": 2024, "codec": "", "ext": "",
+     "art": "folder", "seconds": 5,
+     "track_list": [
+         {"title": "WAV", "ext": "wav", "codec": "pcm_s16le",
+          "sample_fmt": "s16"},
+         {"title": "AIFF", "ext": "aiff", "codec": "pcm_s16be",
+          "sample_fmt": "s16", "args": ["-write_id3v2", "1"]},
+         {"title": "WMA", "ext": "wma", "codec": "wmav2", "bitrate": "128k"},
+         {"title": "WavPack", "ext": "wv", "codec": "wavpack",
+          "sample_fmt": "s16p"},
+         {"title": "Ogg Vorbis", "ext": "ogg", "codec": "vorbis"},
+         {"title": "AAC in M4A", "ext": "m4a", "codec": "aac"},
+         {"title": "FLAC in Matroska", "ext": "mka", "codec": "flac",
+          "sample_fmt": "s16"},
+         {"title": "Not On The Extension List", "ext": "tta", "codec": "tta",
+          "sample_fmt": "s16", "ignored": True},
+     ],
+     "note": "One track per container a music library accepts that no other "
+             "album here uses, plus a True Audio file, which ffmpeg writes "
+             "and Jellyfin's AudioFileExtensions does not list, so it is "
+             "never an item. Seven tracks, eight files."},
+
+    # ---- Cue sheets ------------------------------------------------------
+    {"key": "cue-sidecar", "artist": "Cue Sheets",
+     "album": "One File Album With A Cue Sheet", "year": 2024,
+     "codec": "flac", "ext": "flac", "art": "folder", "seconds": 30,
+     "cue": "sidecar", "shape": "one-file-with-cue",
+     "track_list": [{"title": "One File Album With A Cue Sheet",
+                     "file": "album", "segments": True}],
+     "note": "The common single-file rip: album.flac holding three songs, "
+             "and album.cue saying where each starts. AudioResolver returns "
+             "null for every .cue, and nothing else in the server reads one, "
+             "so this is one thirty-second track."},
+    {"key": "cue-embedded", "artist": "Cue Sheets",
+     "album": "Cue Sheet In A Tag", "year": 2024, "codec": "flac",
+     "ext": "flac", "art": "folder", "seconds": 30, "cue": "embedded",
+     "track_list": [{"title": "Cue Sheet In A Tag", "file": "album",
+                     "segments": True}],
+     "note": "The same rip with its cue sheet in a CUESHEET Vorbis comment, "
+             "as foobar2000 and EAC write it. Nothing reads that either."},
+    {"key": "cue-alone", "artist": "Cue Sheets", "album": "Lone Cue Sheet",
+     "year": 0, "ext": "cue", "art": "none", "cue": "alone",
+     "shape": "cue-only", "track_list": [],
+     "note": "A cue sheet whose audio file is missing. .cue is in the "
+             "server's audio extension list, so the folder still counts as "
+             "holding music, and MusicAlbumResolver makes it an album with "
+             "no tracks. Read from source, not yet measured."},
+
+    # ---- Release-type folders under an artist (ArtistSubfolders) ---------
+    {"key": "release-albums", "artist": "Release Type Folders",
+     "album": "A Studio Album", "year": 2024, "codec": "flac", "ext": "flac",
+     "tracks": 2, "art": "folder", "seconds": 5,
+     "path": "albums/A Studio Album (2024)",
+     "note": "Under albums/, one of the names in ArtistSubfolders."},
+    {"key": "release-singles", "artist": "Release Type Folders",
+     "album": "A Single", "year": 2024, "codec": "flac", "ext": "flac",
+     "tracks": 1, "art": "folder", "seconds": 5,
+     "path": "singles/A Single (2024)", "note": "Under singles/."},
+    {"key": "release-eps", "artist": "Release Type Folders",
+     "album": "An EP", "year": 2024, "codec": "flac", "ext": "flac",
+     "tracks": 2, "art": "folder", "seconds": 5,
+     "path": "eps/An EP (2024)", "note": "Under eps/."},
+    {"key": "release-live", "artist": "Release Type Folders",
+     "album": "A Live Album", "year": 2024, "codec": "flac", "ext": "flac",
+     "tracks": 2, "art": "folder", "seconds": 5,
+     "path": "live/A Live Album (2024)", "note": "Under live/."},
+    {"key": "release-unlisted", "artist": "Unlisted Subfolder",
+     "album": "A Collected Album", "year": 2024, "codec": "flac",
+     "ext": "flac", "tracks": 1, "art": "folder", "seconds": 5,
+     "path": "collected/A Collected Album (2024)",
+     "note": "The control: the same layout under collected/, which is not in "
+             "ArtistSubfolders. Read from source, the artist folder is then "
+             "a plain folder and collected/ is taken for the artist."},
+
+    # ---- Disc folders (AlbumStackingPrefixes) ----------------------------
+    *[{"key": f"discs-{slug}", "artist": "Disc Folder Spellings",
+       "album": f"{label} Disc Folders", "year": 2024, "codec": "flac",
+       "ext": "flac", "tracks": 1, "art": "folder", "seconds": 5,
+       "disc_dirs": dirs, "shape": "discs",
+       "note": f"Disc folders spelled {dirs[0]!r} and {dirs[1]!r}: one album "
+               f"of two discs."}
+      for slug, label, dirs in (
+          ("cd", "CD", ["CD1", "CD2"]),
+          ("cd-spaced", "Lowercase Spaced", ["cd 1", "cd 2"]),
+          ("disk", "Disk", ["Disk 1", "Disk 2"]),
+          ("vol", "Vol", ["Vol. 1", "Vol. 2"]),
+          ("volume", "Volume", ["Volume 1", "Volume 2"]),
+          ("part", "Part", ["Part 1", "Part 2"]),
+          ("act", "Act", ["Act 1", "Act 2"]),
+          ("digital-media", "Digital Media",
+           ["Digital Media 1", "Digital Media 2"]),
+      )],
+    {"key": "discs-spelled-out", "artist": "Disc Folder Spellings",
+     "album": "Spelled Out Disc Folders", "year": 2024, "codec": "flac",
+     "ext": "flac", "tracks": 1, "art": "folder", "seconds": 5,
+     "disc_dirs": ["Disc One", "Disc Two"], "shape": "split",
+     "note": "The control: a number spelled as a word is not a disc folder, "
+             "so this is two albums with the same name."},
+    {"key": "discs-bonus", "artist": "Disc Folder Spellings",
+     "album": "A Bonus Folder Splits The Set", "year": 2024, "codec": "flac",
+     "ext": "flac", "tracks": 1, "art": "folder", "seconds": 5,
+     "disc_dirs": ["Disc 1", "Bonus"], "shape": "split",
+     "note": "The other control: one folder that is not a disc folder stops "
+             "the album resolver outright, so a perfectly good Disc 1 is "
+             "split off with it. Two albums with the same name."},
 ]
 
 TRACK_NAMES = ["Opening", "Second Movement", "Interlude", "The Long One",
                "Reprise", "Closing", "Hidden Track", "Bonus"]
+
+# What a ReplayGain tag moves a track towards. ReplayGain 2.0 and the
+# server's own normalisation task (`-18f - item.LUFS` in DtoService) agree on
+# -18 LUFS; Opus's R128 tags are relative to EBU R128's -23 instead, and are
+# Q7.8 fixed point (RFC 7845 §5.2.1), which is why the two cannot share one
+# number.
+REPLAYGAIN_REFERENCE_LUFS = -18.0
+R128_REFERENCE_LUFS = -23.0
+
+# The levelled tones are one 440 Hz sine, identical in both channels. BS.1770
+# loudness of that is -0.691 + 10*log10(2 * A^2/2) = 20*log10(A) - 0.691 —
+# K-weighting is within 0.1 dB of flat at 440 Hz, which ffmpeg's ebur128
+# filter agrees with to its own 0.1 LU resolution. So a peak level is a
+# loudness, exactly, without measuring anything at build time.
+TONE_HZ = 440
+
+
+def tone_loudness(level_dbfs: float) -> float:
+    """Integrated loudness, in LUFS, of the stereo tone at this peak level."""
+    return level_dbfs - 0.691
+
+
+def track_gain(level_dbfs: float) -> float:
+    """The ReplayGain that brings a tone at this level to the reference."""
+    return REPLAYGAIN_REFERENCE_LUFS - tone_loudness(level_dbfs)
+
+
+def album_loudness(levels) -> float:
+    """The loudness of the tracks played back to back, ungated.
+
+    Equal durations, so it is the power mean. BS.1770's relative gate would
+    drop the quietest track here, which is exactly what an album gain is not
+    meant to do; the ungated number is the one the tags carry.
+    """
+    powers = [10 ** (tone_loudness(lv) / 10) for lv in levels]
+    return 10 * math.log10(sum(powers) / len(powers))
+
+
+def r128_gain(loudness: float) -> str:
+    """An R128_*_GAIN value: Q7.8 dB relative to -23 LUFS."""
+    return str(round((R128_REFERENCE_LUFS - loudness) * 256))
+
+
+CUE_SONGS = ["First Song", "Second Song", "Third Song"]
+CUE_FILE = "album.cue"
+
+
+def cue_sheet(album: dict) -> str:
+    """The cue sheet for a single-file album: three songs, evenly spaced.
+
+    CRLF because that is what every ripper writes. The FILE line names
+    `album.flac` whether or not one is there — the lone cue sheet is the case
+    where it is not.
+    """
+    seconds = album.get("seconds", 30)
+    lines = ['REM GENRE Electronic', f'REM DATE {album["year"] or 2024}',
+             f'PERFORMER "{album["artist"]}"', f'TITLE "{album["album"]}"',
+             'FILE "album.flac" WAVE']
+    for i, song in enumerate(CUE_SONGS):
+        start = seconds * i // len(CUE_SONGS)
+        lines += [f"  TRACK {i + 1:02d} AUDIO", f'    TITLE "{song}"',
+                  f'    PERFORMER "{album["artist"]}"',
+                  f"    INDEX 01 {start // 60:02d}:{start % 60:02d}:00"]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def album_dir(root: str, album: dict) -> str:
+    """Where an album lives. Usually `<artist>/<album> (<year>)`; the
+    release-type fixtures put a folder from ArtistSubfolders in between."""
+    rel = album.get("path") or (f"{album['album']} ({album['year']})"
+                                if album["year"] else album["album"])
+    return os.path.join(root, album["artist"], *rel.split("/"))
+
+
+def disc_dirs(album: dict) -> list[str | None]:
+    """One entry per disc: the folder it lives in, or None for the album's
+    own folder."""
+    if album.get("disc_dirs"):
+        return list(album["disc_dirs"])
+    discs = album.get("discs", 1)
+    return [None] if discs == 1 else [f"Disc {d}" for d in range(1, discs + 1)]
+
+
+def album_tracks(album: dict) -> list[dict]:
+    """Every file an album is made of, with the tags each one carries.
+
+    A table rather than a loop body so the tests can read the fixtures
+    without encoding anything: which levels, which gain strings, which tags
+    must be absent.
+    """
+    dirs = disc_dirs(album)
+    out = []
+    if "track_list" in album:
+        specs = album["track_list"]
+        levels = [s["level"] for s in specs if "level" in s]
+        album_rg = (f"{REPLAYGAIN_REFERENCE_LUFS - album_loudness(levels):.2f} dB"
+                    if levels else None)
+        album_r128 = r128_gain(album_loudness(levels)) if levels else None
+    else:
+        specs = [{"title": TRACK_NAMES[(n - 1) % len(TRACK_NAMES)]}
+                 for n in range(1, album["tracks"] + 1)]
+        album_rg = album_r128 = None
+
+    for disc, sub in enumerate(dirs, 1):
+        for n, spec in enumerate(specs, 1):
+            ext = spec.get("ext", album["ext"])
+            stem = spec.get("file") or f"{n:02d} - {spec['title']}"
+            tags, absent = {}, []
+            gain = spec.get("gain", "-") if "level" in spec else "-"
+            if gain is None or spec.get("r128"):
+                absent += ["REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_ALBUM_GAIN"]
+            elif gain != "-":
+                tags["REPLAYGAIN_TRACK_GAIN"] = gain.format(
+                    track_gain(spec["level"]))
+                tags["REPLAYGAIN_ALBUM_GAIN"] = spec.get("album_gain", album_rg)
+            if spec.get("r128"):
+                tags["R128_TRACK_GAIN"] = r128_gain(
+                    tone_loudness(spec["level"]))
+                tags["R128_ALBUM_GAIN"] = album_r128
+            if album.get("cue") == "embedded":
+                tags["CUESHEET"] = cue_sheet(album)
+            out.append({
+                "disc": disc, "discs": len(dirs), "n": n,
+                "total": len(specs), "title": spec["title"],
+                "rel": os.path.join(sub, f"{stem}.{ext}") if sub
+                       else f"{stem}.{ext}",
+                "ext": ext, "codec": spec.get("codec", album.get("codec", "")),
+                "sample_fmt": spec.get("sample_fmt", album.get("sample_fmt")),
+                "sample_rate": album.get("sample_rate"),
+                "bits": album.get("bits"),
+                "level": spec.get("level"), "segments": spec.get("segments"),
+                "args": spec.get("args", []),
+                "bitrate": spec.get("bitrate"),
+                "ignored": spec.get("ignored", False),
+                "tags": tags, "absent": absent,
+            })
+    return out
+
+
+def _track_expectation(track: dict) -> dict:
+    """What `verify` should find when it probes one track."""
+    want = {"codec": track["codec"]}
+    for field in ("sample_rate", "bits"):
+        if track[field]:
+            want[field] = track[field]
+    if track["tags"]:
+        want["tags"] = track["tags"]
+    if track["absent"]:
+        want["absent"] = track["absent"]
+    if track["level"] is not None:
+        want["lufs"] = round(tone_loudness(track["level"]), 2)
+    return want
+
+
+def music_albums(cfg) -> list[dict]:
+    """The albums this build makes: the tier decides, and so does libopus."""
+    return [a for a in ALBUMS
+            if cfg.includes(a.get("tier", "minimal"))
+            and (a["ext"] != "opus" or ff.have(cfg.ffmpeg, "libopus"))]
+
+
+# Folders above the album that are fixtures in their own right, and the
+# shape `verify` should find them in.
+MUSIC_ARTIST_SHAPES = {
+    "Release Type Folders": "artist-subfolders",
+    "Unlisted Subfolder": "unlisted-subfolder",
+}
 
 
 def build_music(root: str, cfg) -> list[dict]:
@@ -1539,12 +1901,7 @@ def build_music(root: str, cfg) -> list[dict]:
     def album_task(album):
         def run():
             out = []
-            artist_dir = os.path.join(root, album["artist"])
-            album_dir = os.path.join(
-                artist_dir,
-                f"{album['album']} ({album['year']})" if album["year"]
-                else album["album"])
-            discs = album.get("discs", 1)
+            folder = album_dir(root, album)
             art_path = None
             if not cfg.dry_run:
                 # Album art is square, not a 2:3 poster. The server says so
@@ -1558,39 +1915,51 @@ def build_music(root: str, cfg) -> list[dict]:
                 if album["art"] != "none":
                     art_path = artwork.draw(
                         "square", album["key"], album["album"],
-                        os.path.join(album_dir, name), cfg,
+                        os.path.join(folder, name), cfg,
                         subtitle=album["artist"])
 
-            for disc in range(1, discs + 1):
-                target = (album_dir if discs == 1
-                          else os.path.join(album_dir, f"Disc {disc}"))
-                for n in range(1, album["tracks"] + 1):
-                    title = TRACK_NAMES[(n - 1) % len(TRACK_NAMES)]
-                    track_artist = (f"Guest Artist {n}" if album.get("various")
-                                    else album["artist"])
-                    path = os.path.join(
-                        target, f"{n:02d} - {title}.{album['ext']}")
-                    if _audio_track(
-                            path, cfg, album, disc, n, title, track_artist,
-                            art_path if album["art"] == "embedded" else None):
-                        entry = {"library": "Music",
-                                 "key": f"{album['key']}-d{disc}t{n}",
-                                 "path": path}
-                        if album.get("stream"):
-                            entry["stream"] = targets["music-strm"]
-                        out.append(entry)
+            if album.get("cue") in ("sidecar", "alone") and not (
+                    cfg.dry_run or cfg.artwork_only):
+                # A text file the server lists as audio and never reads.
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, CUE_FILE), "w",
+                          encoding="utf-8", newline="") as fh:
+                    fh.write(cue_sheet(album))
+
+            for track in album_tracks(album):
+                path = os.path.join(folder, track["rel"])
+                track_artist = (f"Guest Artist {track['n']}"
+                                if album.get("various") else album["artist"])
+                if _audio_track(
+                        path, cfg, album, track["disc"], track["n"],
+                        track["title"], track_artist,
+                        art_path if album["art"] == "embedded" else None,
+                        track=track):
+                    entry = {"library": "Music",
+                             "key": f"{album['key']}-d{track['disc']}t{track['n']}",
+                             "path": path}
+                    if album.get("stream"):
+                        entry["stream"] = targets["music-strm"]
+                    else:
+                        entry["audio"] = _track_expectation(track)
+                    out.append(entry)
             # The embedded cover was only ever a staging file.
             if album["art"] == "embedded" and art_path and os.path.exists(art_path):
                 os.unlink(art_path)
-            out.append({"library": "Music", "key": album["key"],
-                        "path": album_dir})
+            entry = {"library": "Music", "key": album["key"], "path": folder}
+            if album.get("shape"):
+                entry["shape"] = album["shape"]
+            out.append(entry)
             return out
         return run
 
-    albums = [a for a in ALBUMS
-              if a["ext"] != "opus" or ff.have(cfg.ffmpeg, "libopus")]
+    albums = music_albums(cfg)
     results = _run_all([album_task(a) for a in albums], cfg)
     made = [item for group in results for item in (group or [])]
+    for artist, shape in MUSIC_ARTIST_SHAPES.items():
+        if any(a["artist"] == artist for a in albums):
+            made.append({"library": "Music", "key": f"artist-{shape}",
+                         "path": os.path.join(root, artist), "shape": shape})
 
     # Artist artwork, once per artist rather than once per album — two albums
     # by one artist would otherwise race for the same file. An artist's
@@ -1604,9 +1973,37 @@ def build_music(root: str, cfg) -> list[dict]:
     return made
 
 
+def _tone(track: dict | None, n: int, rate: int, seconds: int) -> str:
+    """The lavfi source for one track."""
+    if track and track.get("level") is not None:
+        # One fixed pitch at a known level, so loudness is the only thing
+        # that differs between tracks — see `tone_loudness`.
+        amp = 10 ** (track["level"] / 20)
+        wave = f"{amp:.6f}*sin(2*PI*{TONE_HZ}*t)"
+        return f"aevalsrc=exprs={wave}|{wave}:c=stereo:s={rate}:d={seconds}"
+    if track and track.get("segments"):
+        # A pitch per cue-sheet song, changing where the INDEX lines say, so
+        # whether a player honoured the cue is audible. Quoted, because the
+        # commas in if() would otherwise split the filter graph.
+        third = seconds / len(CUE_SONGS)
+        freq = f"if(lt(t,{third:g}),330,if(lt(t,{2 * third:g}),440,550))"
+        wave = f"0.3*sin(2*PI*{freq}*t)"
+        return f"aevalsrc=exprs='{wave}|{wave}':c=stereo:s={rate}:d={seconds}"
+    # A different pitch per track, so you can hear which one is playing and
+    # whether shuffle actually shuffled.
+    freq = 220 * (2 ** ((n - 1) / 12.0))
+    return (f"aevalsrc=exprs=0.3*sin(2*PI*{freq:.1f}*t)|"
+            f"0.3*sin(2*PI*{freq * 1.5:.1f}*t):c=stereo:s={rate}:d={seconds}")
+
+
 def _audio_track(path: str, cfg, album, disc: int, n: int, name: str,
-                 track_artist: str, cover: str | None) -> bool:
-    """One tagged audio file. Tags come from ffmpeg's metadata options."""
+                 track_artist: str, cover: str | None, *,
+                 track: dict | None = None) -> bool:
+    """One tagged audio file. Tags come from ffmpeg's metadata options.
+
+    `track` is a row from `album_tracks`, and carries what differs per file
+    rather than per album: the container, the level, the extra tags.
+    """
     if album.get("stream"):
         # A shortcut has no tags at all, so `untagged` would be redundant here
         # and `cover` has nothing to embed into — the two things this function
@@ -1614,33 +2011,42 @@ def _audio_track(path: str, cfg, album, disc: int, n: int, name: str,
         return _strm(path, strm_targets(cfg)["music-strm"], cfg)
     if cfg.dry_run:
         return True
+    ext = os.path.splitext(path)[1][1:]
     if cfg.artwork_only:
         # The audio is already encoded and is not what this run is about —
         # but for an album whose art lives *inside* the files, the picture is
         # the only thing that is stale, and leaving it would mean "redraw
         # every image" quietly skipped a third of the music library.
         if (cover and os.path.exists(cover) and os.path.exists(path)
-                and album["ext"] in ("flac", "mp3", "m4a")):
+                and ext in ("flac", "mp3", "m4a")):
             return _reembed_cover(path, cover, cfg)
         return os.path.exists(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # A different pitch per track, so you can hear which one is playing and
-    # whether shuffle actually shuffled.
-    freq = 220 * (2 ** ((n - 1) / 12.0))
+    track = track or {}
     seconds = album.get("seconds", 20)
+    rate = track.get("sample_rate") or 44100
     argv = [cfg.ffmpeg, "-hide_banner", "-nostdin", "-y",
-            "-f", "lavfi", "-i",
-            f"aevalsrc=exprs=0.3*sin(2*PI*{freq:.1f}*t)|0.3*sin(2*PI*{freq * 1.5:.1f}*t)"
-            f":c=stereo:s=44100:d={seconds}"]
-    embed = cover and os.path.exists(cover) and album["ext"] in ("flac", "mp3", "m4a")
+            "-f", "lavfi", "-i", _tone(track, n, rate, seconds)]
+    embed = cover and os.path.exists(cover) and ext in ("flac", "mp3", "m4a")
     if embed:
         argv += ["-i", cover]
     argv += ["-map", "0:a"]
     if embed:
         argv += ["-map", "1:v", "-c:v", "mjpeg", "-disposition:v", "attached_pic"]
-    argv += ["-c:a", album["codec"], "-t", str(seconds)]
-    if album["codec"] == "libmp3lame":
-        argv += ["-b:a", album.get("bitrate", "192k")]
+    codec = track.get("codec") or album["codec"]
+    if codec == "vorbis":
+        # libvorbis where it exists; ffmpeg's own encoder is marked
+        # experimental and wants saying so, but writes a valid stream.
+        if ff.have(cfg.ffmpeg, "libvorbis"):
+            codec = "libvorbis"
+        else:
+            argv += ["-strict", "-2"]
+    argv += ["-c:a", codec, "-t", str(seconds)]
+    if track.get("sample_fmt"):
+        argv += ["-sample_fmt", track["sample_fmt"]]
+    if codec in ("libmp3lame", "wmav2"):
+        argv += ["-b:a", track.get("bitrate") or album.get("bitrate", "192k")]
+    argv += track.get("args", [])
 
     if not album.get("untagged"):
         argv += [
@@ -1648,12 +2054,14 @@ def _audio_track(path: str, cfg, album, disc: int, n: int, name: str,
             "-metadata", f"artist={track_artist}",
             "-metadata", f"album_artist={album['artist']}",
             "-metadata", f"album={album['album']}",
-            "-metadata", f"track={n}/{album['tracks']}",
-            "-metadata", f"disc={disc}/{album.get('discs', 1)}",
+            "-metadata", f"track={n}/{track.get('total', album.get('tracks'))}",
+            "-metadata", f"disc={disc}/{track.get('discs', album.get('discs', 1))}",
             "-metadata", f"genre={'Electronic'}",
         ]
         if album["year"]:
             argv += ["-metadata", f"date={album['year']}"]
+        for key, value in track.get("tags", {}).items():
+            argv += ["-metadata", f"{key}={value}"]
     tmp = ff.temp_path(path)
     argv += [tmp]
     try:

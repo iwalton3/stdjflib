@@ -569,7 +569,11 @@ In the library's settings that means:
   episodes that exist in several versions, and a season built from `.strm`
   stream files.
 - `Music/` — FLAC, MP3, Opus and ALAC albums; embedded and folder artwork;
-  multi-disc, various-artists and completely untagged cases.
+  multi-disc, various-artists and completely untagged cases; ReplayGain on
+  tones at known levels (`Loudness Lab/`), 24/96, 24/192 and 32-bit float
+  files (`Sample Rates/`), one track per music container (`Container
+  Shelf/`), cue sheets (`Cue Sheets/`), release-type folders under an artist
+  and every disc-folder spelling the server stacks on.
 - `Photos/` — all eight EXIF orientations, and several image formats.
 - `Mixed Content/` — videos and photographs in one tree, at uneven depths,
   with folders that hold one kind, the other, or both. The untidy counterpart
