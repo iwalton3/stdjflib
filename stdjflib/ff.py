@@ -118,6 +118,44 @@ def filters(ffmpeg: str = "ffmpeg") -> frozenset[str]:
     return frozenset(names)
 
 
+@functools.lru_cache(maxsize=8)
+def bsfs(ffmpeg: str = "ffmpeg") -> frozenset[str]:
+    """The set of bitstream filter names this ffmpeg has.
+
+    `dovi_rpu` arrived in ffmpeg 7.1 and is the only way to get a Dolby Vision
+    configuration record written without the encoder's help.
+    """
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-bsfs"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    # One name per line, under a "Bitstream filters:" heading.
+    return frozenset(line.strip() for line in proc.stdout.splitlines()
+                     if line.strip() and not line.endswith(":"))
+
+
+def first_frame_side_data(path: str, ffprobe: str = "ffprobe") -> list[str]:
+    """The side data types on the first video frame, as ffprobe names them.
+
+    Stream-level side data says what the container *claims*; this says what
+    the decoder actually found in the bitstream.
+    """
+    argv = [ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", "%+#1", "-show_frames", "-of", "json", path]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        frames = json.loads(proc.stdout).get("frames", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    if not frames:
+        return []
+    return [sd.get("side_data_type", "")
+            for sd in frames[0].get("side_data_list", [])]
+
+
 def has_filter(ffmpeg: str, name: str) -> bool:
     return name in filters(ffmpeg)
 

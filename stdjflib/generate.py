@@ -21,7 +21,7 @@ import os
 import shutil
 import tempfile
 
-from . import ff, pgs, subs, vobsub
+from . import dovi, ff, pgs, subs, vobsub
 from .recipes import Recipe, Sub
 
 # Distinct pitch per channel, in the order ffmpeg lays each layout out.
@@ -202,6 +202,8 @@ def describe(rec: Recipe) -> str:
             bits.append("3:2 pulldown")
         if v.hdr:
             bits.append(v.hdr.upper())
+        if v.dovi:
+            bits.append(f"Dolby Vision {v.dovi}")
         lines.append("  ".join(bits))
     else:
         lines.append("no video stream")
@@ -585,6 +587,8 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
             codec_args += list(v.args)
             if v.hdr:
                 codec_args += _hdr_args(v)
+            if v.dovi:
+                codec_args += _dovi_args(v)
         elif v.hdr:
             codec_args += ["-color_primaries", "bt2020", "-colorspace", "bt2020nc",
                            "-color_trc",
@@ -660,6 +664,107 @@ def _hdr_args(v) -> list[str]:
     return []
 
 
+def _dovi_args(v) -> list[str]:
+    """The base layer of a Dolby Vision recipe: colour tags and x265 params.
+
+    `bframes=0` is not taste. The RPUs are spliced into a raw Annex B stream,
+    and raw HEVC carries no timestamps; ffmpeg regenerates them on the way
+    back in, and cannot for reordered frames — the remux fails with "Can't
+    write packet with unknown timestamp".
+    """
+    prof = dovi.PROFILES[v.dovi]
+    params = "log-level=error:bframes=0:repeat-headers=1"
+    args: list[str] = []
+    if prof.color:
+        prim, trc, matrix = prof.color
+        args += ["-color_primaries", prim, "-color_trc", trc,
+                 "-colorspace", matrix]
+        params += f":colorprim={prim}:transfer={trc}:colormatrix={matrix}"
+        if trc == "smpte2084":
+            # An 8.1 base layer is HDR10, mastering metadata and all.
+            params += (":hdr10=1:hdr10-opt=1"
+                       ":master-display=G(13250,34500)B(7500,3000)"
+                       "R(34000,16000)WP(15635,16450)L(10000000,1)"
+                       ":max-cll=1000,400")
+    else:
+        # Profile 5: untagged (that is what makes `dovi_rpu` pick 5) and
+        # full range, as its RPU's bl_video_full_range_flag says.
+        params += ":range=full"
+    return args + ["-x265-params", params]
+
+
+def dovi_remux_command(rec: Recipe, spliced: str, base: str,
+                       out_path: str) -> list[str]:
+    """Put the spliced video back beside everything else, with the record.
+
+    `dovi_rpu` finds no configuration record on a raw stream, writes one from
+    the colour tags ("No Dolby Vision configuration record found? Generating
+    one" is expected and harmless), and re-serialises every RPU through
+    ffmpeg's own writer. MP4 needs `-strict unofficial` or the muxer drops the
+    `dvcC` box with a warning and exits 0.
+    """
+    v = rec.video
+    argv = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+            "-r", v.fps, "-i", spliced, "-i", base,
+            "-map", "0:v", "-map", "1", "-map", "-1:v",
+            "-map_metadata", "1", "-map_chapters", "1",
+            "-c", "copy", "-bsf:v", "dovi_rpu=compression=none",
+            "-strict", "unofficial"]
+    muxer = muxer_for(rec.container)
+    if muxer in ("mp4", "mov"):
+        # hvc1, not dvh1: the record alone has to say Dolby Vision, because a
+        # dvh1 tag would make Jellyfin call it Dolby Vision on its own.
+        argv += ["-tag:v", "hvc1", "-movflags", "+faststart"]
+    return argv + ["-f", muxer, out_path]
+
+
+def _add_dolby_vision(rec: Recipe, base: str, out_path: str, workdir: str,
+                      cfg) -> None:
+    """Base file -> Annex B -> RPU per access unit -> remux with the record."""
+    annexb = os.path.join(workdir, "base.hevc")
+    ff.run([cfg.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+            "-i", base, "-map", "0:v", "-c", "copy",
+            "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", annexb],
+           verbose=cfg.verbose)
+    with open(annexb, "rb") as fh:
+        stream = fh.read()
+    payload = dovi.rpu(dovi.PROFILES[rec.video.dovi])
+    spliced_bytes, count = dovi.splice(stream, lambda _i: payload)
+    if not count:
+        raise RuntimeError(f"{rec.key}: no access units to carry an RPU")
+    spliced = os.path.join(workdir, "dv.hevc")
+    with open(spliced, "wb") as fh:
+        fh.write(spliced_bytes)
+    ff.run([cfg.ffmpeg] + dovi_remux_command(rec, spliced, base, out_path),
+           verbose=cfg.verbose)
+    # Checked here as well as in `verify`, because the failure is silent and
+    # version-dependent: for an 8.2 (BT.709) stream jellyfin-ffmpeg 7.1.1
+    # computes the record — its own stream dump prints "compatibility id: 2"
+    # — and then neither muxer writes it, exit 0; ffmpeg 9.1 writes it. That
+    # is why there is no 8.2 recipe. A file with RPUs and no record is not
+    # Dolby Vision to anything that reads containers, Jellyfin included.
+    want = dovi.PROFILES[rec.video.dovi]
+    got = dovi_record(ff.probe(out_path, cfg.ffprobe))
+    if not got or (got.get("dv_profile"), got.get("dv_bl_signal_compatibility_id")) \
+            != (want.dv_profile, want.compat_id):
+        os.remove(out_path)
+        raise ValueError(
+            f"{rec.key}: this ffmpeg wrote no Dolby Vision {want.name} record "
+            f"(got {got or 'none'}); not shipping a file that only looks like one")
+
+
+def dovi_record(probe: dict) -> dict | None:
+    """The first video stream's DOVI configuration record, as ffprobe gives it."""
+    for s in probe.get("streams", []):
+        if s.get("codec_type") != "video":
+            continue
+        for sd in s.get("side_data_list", []):
+            if sd.get("side_data_type") == "DOVI configuration record":
+                return sd
+        return None
+    return None
+
+
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
@@ -679,8 +784,12 @@ def build(rec: Recipe, out_path: str, cfg, *, allow_hw: bool = False) -> Result:
     if limit:
         raise ValueError(f"{rec.key}: {limit}")
 
+    dolby = bool(rec.video and rec.video.dovi)
+    if dolby and "dovi_rpu" not in ff.bsfs(cfg.ffmpeg):
+        return Result(rec, None, skipped="ffmpeg lacks the dovi_rpu bsf (7.1+)")
+
     hw_encoder = None
-    if allow_hw and rec.video:
+    if allow_hw and rec.video and not dolby:
         candidate = cfg.hw_encoder(rec.video.encoder)
         if candidate and ff.have(cfg.ffmpeg, candidate):
             hw_encoder = candidate
@@ -707,13 +816,19 @@ def build(rec: Recipe, out_path: str, cfg, *, allow_hw: bool = False) -> Result:
         object.__setattr__(rec, "_embedded", embedded)
 
         tmp = ff.temp_path(out_path)
-        argv = [cfg.ffmpeg] + build_command(rec, tmp, workdir,
+        # A Dolby Vision file is made twice: the base layer first, in the
+        # scratch directory, then a remux that adds the RPUs and the record.
+        first = (os.path.join(workdir, "base." + rec.container) if dolby
+                 else tmp)
+        argv = [cfg.ffmpeg] + build_command(rec, first, workdir,
                                             font_file=cfg.font_file,
                                             video_encoder=hw_encoder)
         if cfg.dry_run:
             return Result(rec, out_path, sidecars=tuple(sidecars))
 
         ff.run(argv, verbose=cfg.verbose)
+        if dolby:
+            _add_dolby_vision(rec, first, tmp, workdir, cfg)
 
         if rec.broken == "truncate":
             size = os.path.getsize(tmp)

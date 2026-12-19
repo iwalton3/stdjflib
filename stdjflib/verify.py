@@ -18,7 +18,7 @@ import dataclasses
 import json
 import os
 
-from . import artwork, config, ff, origin, recipes, strm
+from . import artwork, config, dovi, ff, origin, recipes, strm
 
 # Beyond this many artwork files in one library, only a sample is probed. A
 # bulk library is thousands of images of half a dozen shapes, and probing all
@@ -81,6 +81,8 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
                 issues.append(
                     f"{rec.key}: {v.get('width')}x{v.get('height')}, "
                     f"expected {rec.video.width}x{rec.video.height}")
+            if rec.video.dovi:
+                issues += _check_dovi(rec, v, path, cfg)
             if rec.video.sar and v.get("sample_aspect_ratio") not in (
                     rec.video.sar, rec.video.sar.replace(":", "/")):
                 issues.append(f"{rec.key}: SAR is {v.get('sample_aspect_ratio')}, "
@@ -126,6 +128,42 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
             issues.append(f"{rec.key}: sidecar {name} has {got}, "
                           f"expected {list(want_codecs)}")
 
+    return issues
+
+
+def _check_dovi(rec, stream: dict, path: str, cfg) -> list[str]:
+    """Both halves of Dolby Vision: the record, and RPUs the decoder finds.
+
+    Spelled out against `dovi.PROFILES` rather than re-deriving anything from
+    the RPU writer. The record is what Jellyfin reads (`ProbeResultNormalizer`
+    copies it onto the MediaStream); the RPUs are what a player needs, and a
+    file can carry either one without the other.
+    """
+    want = dovi.PROFILES[rec.video.dovi]
+    issues = []
+    record = next((sd for sd in stream.get("side_data_list", [])
+                   if sd.get("side_data_type") == "DOVI configuration record"),
+                  None)
+    if record is None:
+        return [f"{rec.key}: no Dolby Vision configuration record"]
+    got = (record.get("dv_profile"), record.get("dv_bl_signal_compatibility_id"),
+           record.get("rpu_present_flag"), record.get("bl_present_flag"),
+           record.get("el_present_flag"))
+    expected = (want.dv_profile, want.compat_id, 1, 1, 0)
+    if got != expected:
+        issues.append(f"{rec.key}: DOVI record (profile, compat, rpu, bl, el) "
+                      f"is {got}, expected {expected}")
+    # Jellyfin calls an 8.x record DOVIInvalid unless the base layer's tags
+    # agree with its compatibility id, so the tags are part of the fixture.
+    tags = (stream.get("color_primaries"), stream.get("color_transfer"),
+            stream.get("color_space"))
+    if want.color and tags != want.color:
+        issues.append(f"{rec.key}: base layer tagged {tags}, "
+                      f"expected {want.color}")
+    sides = ff.first_frame_side_data(path, cfg.ffprobe)
+    if "Dolby Vision Metadata" not in sides:
+        issues.append(f"{rec.key}: first frame carries no Dolby Vision RPU "
+                      f"(side data: {sides})")
     return issues
 
 
