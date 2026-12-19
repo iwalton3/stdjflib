@@ -742,6 +742,54 @@ value survives only where no provider spoke.
 
 ---
 
+# Dolby Vision
+
+## 31. Nothing in the library was Dolby Vision — FIXED for 8.1, 8.4 and 5
+
+`CLAUDE.md` called it impossible: "No encoder exists outside licensed
+tooling." True of the encoder, and beside the point — single-layer DV is
+HEVC with one extra NAL per frame and a container record, and both are
+reachable. `dovi.py` writes the RPU (static metadata, identity polynomial
+reshaping, no NLQ, L1 and L6), splices one into every access unit, and
+ffmpeg's `dovi_rpu` bsf writes the record on a stream-copy remux.
+
+| Fixture | record (profile, compat) | base tags | `VideoRangeType` (read from source) |
+| --- | --- | --- | --- |
+| `h-dovi-p81` (mkv, minimal) | 8, 1 | bt2020 / smpte2084 | `DOVIWithHDR10` |
+| `h-dovi-p81-mp4` (hvc1) | 8, 1 | bt2020 / smpte2084 | `DOVIWithHDR10` |
+| `h-dovi-p84` | 8, 4 | bt2020 / arib-std-b67 | `DOVIWithHLG` |
+| `h-dovi-p5` | 5, 0 | untagged, full range | `DOVI` |
+
+Measured with ffprobe (jellyfin-ffmpeg 7.1.1 and ffmpeg 9.1): every file
+carries `DOVI configuration record` with `rpu_present_flag=1`,
+`bl_present_flag=1`, `el_present_flag=0`, `dv_level=1`, and every frame
+carries `Dolby Vision RPU Data` and `Dolby Vision Metadata`; the hand-written
+RPU parses with `-err_detect crccheck+explode`. `verify` checks the record,
+the tags and the first frame's side data.
+
+**Not measured:** what 12.0 reports. `ProbeResultNormalizer` copies the
+record onto the stream and `MediaStream.GetVideoColorRange` maps it as in the
+table, but no server has scanned these yet. Nor has any of them been played
+on a Dolby Vision display — the reshaping is the identity, so the picture is
+the base layer either way, and what these test is the signalling: range
+badges, direct-play decisions, and the transcode a client without DV should
+ask for on profile 5.
+
+**Still missing:**
+
+- **8.2** (BT.709 base, `DOVIWithSDR`): the bsf computes the record on
+  jellyfin-ffmpeg 7.1.1 and neither muxer writes it; ffmpeg 9.1 writes it.
+  Not shipped while one supported ffmpeg cannot make it.
+- **10** (AV1): the RPU goes in an ITU-T T.35 metadata OBU, not a NAL. The
+  bsf handles AV1, so it is the splice that is missing.
+- **7** (dual layer, enhancement layer) and **`DOVIInvalid`** (a record whose
+  id disagrees with the tags): the bsf derives the id from the tags, so a
+  mismatch would need the record written another way.
+- **HDR10+ alongside DV** (`DOVIWithHDR10Plus`): needs an HDR10+ SEI the
+  pipeline has no source for.
+
+---
+
 ## Working on these
 
 Read `CLAUDE.md` first — the invariants there all apply, in particular:
