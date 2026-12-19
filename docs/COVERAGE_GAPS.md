@@ -983,11 +983,24 @@ media source, container `disc`, no streams, no runtime, and
 `SupportsDirectPlay`, `SupportsDirectStream` and `SupportsTranscoding` all
 true. `IsPlaceHolder` is read by the image, probe and trickplay providers
 and by nothing on the playback path. A static `GET /Videos/{id}/stream`
-then fails or succeeds by `VideoType`: the dvd stub is **400** and the
-bluray one **404** (the server treats the path as a disc folder —
-"Directory does not exist" in the log), while the vhs and tokenless stubs
-are **200**, `application/octet-stream`, and serve the `<discstub>` XML as
-the video. `CanDownload` is false for the Dvd and BluRay stubs and true for
+then fails or succeeds by `VideoType`, and even `static=true` goes through
+the encoder for a disc type:
+
+* **Dvd stub → 400, and an unhandled exception in the server log.**
+  `EncodingHelper.GetInputArgument` → `MediaEncoder.GenerateConcatConfig` →
+  `GetPrimaryPlaylistVobFiles`, which lists the path as a DVD folder,
+  logs `Directory does not exist: …(2020).dvd.disc`, gets no `.vob` files,
+  and then indexes `allVobs[0]` on the empty list:
+  `System.ArgumentOutOfRangeException` at `MediaEncoder.cs:1296`, logged
+  `[ERR]` by `ExceptionMiddleware` with the full stack, once per request.
+  The fallback "first title if no big title is found" has no guard for
+  *no title at all*, so this is a server bug any client tapping play on a
+  DVD stub triggers.
+* **BluRay stub → 404**, logged `[ERR]` as "Could not find a part of the
+  path" — the same folder assumption, failing as `DirectoryNotFound`
+  rather than an index error.
+* **vhs, tokenless and every other `VideoFile` stub → 200**,
+  `application/octet-stream`, serving the `<discstub>` XML as the video. `CanDownload` is false for the Dvd and BluRay stubs and true for
 the others. So it is the client that has to check `IsPlaceHolder` and
 refuse; the server will hand it a URL either way.
 

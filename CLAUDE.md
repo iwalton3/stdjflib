@@ -1046,8 +1046,12 @@ and a file called mvc that is not would misrepresent its own stream.
 `VideoType` Dvd/BluRay/VideoFile come back exactly as `DISC_STUBS` says, but
 `PlaybackInfo` answers 200 with direct play allowed and no `ErrorCode`, and
 a static stream of a vhs or tokenless stub serves the stub's XML as
-`application/octet-stream` (a Dvd stub is 400, a BluRay one 404). Measured
-on the same build; the client has to check `IsPlaceHolder`.
+`application/octet-stream`. A Dvd stub is 400 by way of an unhandled
+`ArgumentOutOfRangeException` in `MediaEncoder.GetPrimaryPlaylistVobFiles`
+(no `.vob` files, then `allVobs[0]`), logged at `[ERR]` with a stack trace
+on every request; a BluRay one is 404 (`DirectoryNotFound`). That trace in
+the log is the fixture working, not a broken library. Measured on the same
+build; the client has to check `IsPlaceHolder`.
 
 ## Jellyfin server gotchas
 

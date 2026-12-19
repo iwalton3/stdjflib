@@ -925,7 +925,9 @@ def _stereo_movies(root: str, cfg) -> list[dict]:
 # `IsPlaceHolder` is read by the image, probe and trickplay providers and by
 # no playback path. What a static `/Videos/{id}/stream` then does depends on
 # `VideoType`: a Dvd stub is 400 and a BluRay one 404 (the server opens the
-# path as a disc *folder* and it is a file), and every other stub is 200,
+# path as a disc *folder* and it is a file; for the Dvd stub that ends in an
+# unhandled `ArgumentOutOfRangeException` in `GetPrimaryPlaylistVobFiles`,
+# indexing an empty list of `.vob` files), and every other stub is 200,
 # `application/octet-stream`, serving the `<discstub>` XML as the video. A
 # client has to look at `IsPlaceHolder` itself.
 #
