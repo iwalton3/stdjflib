@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (545 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -39,6 +39,7 @@ filter or muxer problem.
 | `stdjflib/generate.py` | Recipe → ffmpeg invocation → file |
 | `stdjflib/vobsub.py` | the hand-written VobSub (.idx/.sub) encoder |
 | `stdjflib/pgs.py` | the hand-written PGS (.sup) encoder, on `vobsub`'s raster |
+| `stdjflib/dovi.py` | the hand-written Dolby Vision RPU writer, and the Annex B splice that carries it |
 | `stdjflib/subs.py` | subtitle sample text and the SRT/ASS/VTT writers |
 | `stdjflib/books.py` | the hand-written EPUB, PDF, CBZ/CBT and comic-metadata writers, and the derived filler text the long ones are filled with |
 | `stdjflib/boxsets.py` | `collection.xml`, and the Emby-dialect parser it is written against |
@@ -1184,12 +1185,68 @@ Points that were not obvious:
 - The terminal control sequence points at itself. That is how a decoder knows
   it has reached the end.
 
+## Dolby Vision, specifically
+
+**There is no Dolby Vision encoder here; a profile 5 or 8 file is made
+without one.** Single-layer Dolby Vision is ordinary HEVC plus one NAL unit
+of type 62 (the RPU) at the end of every access unit, plus a configuration
+record in the container. `generate._add_dolby_vision` encodes the base layer
+with libx265, copies it out as Annex B, `dovi.splice` appends a hand-written
+RPU to every access unit, and a stream-copy remux through the **`dovi_rpu`
+bitstream filter** (ffmpeg 7.1+) writes the record from the colour tags and
+re-serialises every RPU through ffmpeg's own writer. So the RPUs in the
+library are ffmpeg's; `dovi.py`'s only have to parse — which is why
+`test_dovi.py` reads them back with an independent parser, exactly as
+`test_subs.py` does for VobSub.
+
+Routes that do **not** work, measured on ffmpeg 9.1 and jellyfin-ffmpeg 7.1.1:
+
+- `libx265 -dolbyvision 1` picks profile 8.1 from frame tags and then fails
+  on the first frame, "Error encoding a frame: Invalid data": the wrapper
+  writes RPUs only from `AV_FRAME_DATA_DOVI_METADATA` on each input frame,
+  and nothing on a command line attaches that to a synthetic frame.
+- x265's `dolby-vision-rpu=<file>` is read by the x265 *program*, not by the
+  library ffmpeg links, so `-x265-params` cannot reach it.
+
+Four things that look like tooling faults:
+
+- **The CRC is CRC-32/MPEG-2, not `zlib.crc32`.** Non-reflected, init
+  `0xFFFFFFFF`, no final XOR. zlib's is the reflected variant and fails
+  `-err_detect crccheck` ("RPU CRC mismatch").
+- **The base layer has no B-frames.** Raw Annex B carries no timestamps, and
+  ffmpeg cannot regenerate them for reordered frames: "Can't write packet
+  with unknown timestamp".
+- **MP4 drops the record without `-strict unofficial`** — one warning, exit 0.
+- **The 8.x suffix is not in the RPU.** It is the record's compatibility id,
+  derived from the base layer's tags (PQ → 1, HLG → 4, untagged → profile 5),
+  and Jellyfin's `GetVideoColorRange` returns `DOVIInvalid` when tags and id
+  disagree — measured on 13.0.0 with an 8.1 retagged BT.709. There is no 8.2: jellyfin-ffmpeg 7.1.1 computes the BT.709
+  record and then neither muxer writes it, exit 0 (9.1 does). The build
+  re-probes every DV file and refuses one without the expected record.
+
+**A `dvh1` tag without a record reads as SDR, not as Dolby Vision.** The tag
+alone sends `GetVideoColorRange` into its Dolby Vision branch, the missing
+profile falls to the `_ => SDR` arm, and a PQ stream comes back `VideoRange`
+SDR — measured on a source build of master `4ed6ac128a` (reports 13.0.0). That
+is why the MP4 is `hvc1` and the record is the only thing that says DV.
+
+**No DV file direct-plays to a client that does not name its range type,
+and the fallback is a remux.** `ConditionProcessor` does not let
+`DOVIWithHDR10` satisfy `HDR10`, so 8.1 and 8.4 are refused with
+`VideoRangeTypeNotSupported`; `EncodingHelper` then copies the video, RPUs
+and all — 8.4 even to a client that listed only `SDR|HDR10`. Profile 5 is
+re-encoded through `tonemapx` to SDR for any client without `DOVI`, and
+software tone mapping ignores `EnableTonemapping`. Measured, same build;
+§31 has the table.
+
+Profile 10 (AV1) is not done: the RPU would have to be wrapped in a T.35
+metadata OBU rather than a NAL. `docs/COVERAGE_GAPS.md` §31 has the rest.
+
 ## Deliberately not implemented
 
 - **PGS subtitles.** ffmpeg can decode `hdmv_pgs_subtitle` but not encode it,
   and unlike VobSub the format is not worth hand-writing for one test case.
   VobSub reaches the same burn-in code path in Jellyfin.
-- **Dolby Vision.** No encoder exists outside licensed tooling.
 - **Checksums in the catalog.** Sizes are recorded for estimating a build, but
   completeness is checked against the `Content-Length` of the actual request.
   Treating a recorded size as a checksum makes the tool fail whenever a mirror

@@ -128,6 +128,7 @@ are malformed upstream** and are kept deliberately, because a sidecar the
 server refuses to parse is a case worth having
 
 **Colour and motion** HDR10 with mastering metadata · HLG · BT.709 SDR ·
+Dolby Vision 8.1 (MKV and MP4), 8.4 and 5, one RPU per frame ·
 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 / 60 / 120 fps · true interlaced
 1080i TFF and 480i BFF · 3:2 pulldown · anamorphic PAL (SAR 64:45, the
 broadcast case) and an arbitrary 3:2 sample aspect MPEG-2 cannot express ·

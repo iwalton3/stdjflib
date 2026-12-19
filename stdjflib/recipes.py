@@ -30,6 +30,9 @@ class Video:
     telecine: bool = False
     hdr: str | None = None          # "hdr10" | "hlg"
     bitrate: str = "1500k"
+    # A Dolby Vision profile from `dovi.PROFILES` ("8.1", "8.4", "5").
+    # It brings its own colour tagging, so leave `hdr` unset beside it.
+    dovi: str | None = None
 
     @property
     def label(self) -> str:
@@ -548,6 +551,75 @@ def _subtitles() -> list[Recipe]:
 # Colour, HDR, frame rate, scan type, aspect
 # --------------------------------------------------------------------------
 
+# Which `VideoRangeType` Jellyfin derives from each profile's configuration
+# record — `MediaStream.GetVideoColorRange`, measured on a source build of
+# master `4ed6ac128a` (reports 13.0.0). 8.x is decided by the record's
+# compatibility id *and* the base layer's tags agreeing: an 8.1 record on a
+# stream retagged BT.709 comes back `DOVIInvalid`, also measured.
+DOVI_RANGE_TYPES = {
+    "8.1": "DOVIWithHDR10",
+    "8.4": "DOVIWithHLG",
+    "5": "DOVI",
+}
+
+
+def _dolby_vision() -> list[Recipe]:
+    """Single-layer Dolby Vision, one recipe per compatibility id.
+
+    Made by `dovi.py` and the `dovi_rpu` bitstream filter rather than by an
+    encoder: one hand-written RPU per frame, a configuration record written
+    from the colour tags. 720p and ten seconds, because the base layer is
+    encoded once and remuxed once, and the 8.1 one is in the minimal tier.
+    """
+    common = dict(group="HDR and Colour", duration=10)
+
+    def video(profile: str) -> Video:
+        return Video(encoder="libx265", width=1280, height=720,
+                     pix_fmt="yuv420p10le", dovi=profile)
+
+    return [
+        Recipe(
+            key="h-dovi-p81", title="Dolby Vision 8.1 (HDR10 base)",
+            notes="Dolby Vision profile 8.1: an HDR10 base layer, with mastering "
+                  "metadata, plus one RPU per frame and a configuration record. "
+                  "Jellyfin reports DOVIWithHDR10 and will not direct-play it to "
+                  "a client that lists only HDR10; it remuxes instead, copying "
+                  "the video with the RPUs still in it. The RPU is an identity "
+                  "reshaping, so the picture is the same either way — this "
+                  "tests the signalling, not the tone mapping.",
+            video=video("8.1"), **common,
+        ),
+        Recipe(
+            key="h-dovi-p81-mp4", title="Dolby Vision 8.1 in MP4",
+            container="mp4",
+            notes="Dolby Vision 8.1 in MP4: the record is a dvcC box and the "
+                  "sample entry is hvc1, not dvh1, so the box is the only thing "
+                  "that says Dolby Vision. The same stream as the Matroska one, "
+                  "which carries its record as a BlockAdditionMapping instead.",
+            video=video("8.1"), tier="standard", **common,
+        ),
+        Recipe(
+            key="h-dovi-p84", title="Dolby Vision 8.4 (HLG base)",
+            notes="Dolby Vision profile 8.4, the HLG-compatible one phones record. "
+                  "Jellyfin reports DOVIWithHLG and, for a client without Dolby "
+                  "Vision, remuxes rather than direct-plays it, copying the video "
+                  "even when the client did not list HLG.",
+            video=video("8.4"), tier="standard", **common,
+        ),
+        Recipe(
+            key="h-dovi-p5", title="Dolby Vision 5 (no fallback)",
+            notes="Dolby Vision profile 5: no compatible base layer, so there is "
+                  "nothing to fall back to and Jellyfin reports plain DOVI. A real "
+                  "one is IPTPQc2 and looks green and purple without a Dolby "
+                  "Vision decoder; this one's base layer is ordinary full-range "
+                  "YCbCr, so it looks right. Jellyfin reports DOVI, and for a "
+                  "client without Dolby Vision re-encodes it through tonemapx to "
+                  "SDR, even one that accepts HDR10 and HLG.",
+            video=video("5"), tier="standard", **common,
+        ),
+    ]
+
+
 def _color_and_motion() -> list[Recipe]:
     common = dict(duration=20)
     hdr = [
@@ -579,7 +651,7 @@ def _color_and_motion() -> list[Recipe]:
                         pix_fmt="yuv420p10le", hdr="hlg"),
             tier="standard", **common,
         ),
-    ]
+    ] + _dolby_vision()
 
     rates = [
         Recipe(
