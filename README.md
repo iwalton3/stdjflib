@@ -180,8 +180,9 @@ spellings in one season, from `1x02` and `s1 e4` to `[Group][Show][08]` and
 spelled `S01`, `Season 2` and `season 3` · a fansub-named anime show with no
 season anywhere · scene release names, loose and as a folder · the
 junk-token trap, where `The DVD Club` comes back as `The` · frame-packed
-3D in all four layouts and both spellings, plus a `.mk3d` that is not 3D to
-the server · one `.disc` placeholder stub per stub type
+3D in all four layouts and both spellings, plus a tokenless half-width
+`.mk3d` the server labels full side-by-side · one `.disc` placeholder stub
+per stub type, which the server does not refuse to play
 
 **Remote sources** `.strm` stream files, which are a line of text where a media
 file would be: as a loose movie, in a folder of its own, as an episode, as

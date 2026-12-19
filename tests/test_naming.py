@@ -32,7 +32,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from stdjflib import libraries, nfo, verify
+from stdjflib import generate, libraries, nfo, verify
 
 _I = re.IGNORECASE
 
@@ -449,7 +449,7 @@ class EpisodeSpellingsTest(unittest.TestCase):
     def test_the_folder_fills_in_every_missing_season(self):
         """`FillMissingEpisodeNumbersFromPath` falls back to the season
         folder's number only when the parse left the season empty; the folder
-        is `Season 01`, so every episode should be in season 1."""
+        is `Season 01`, so every episode is in season 1 (measured, all sixteen)."""
         show = _show("spellings-show")
         self.assertEqual(1, season_of_folder(
             "Season 01", f"{show['title']} ({show['year']})"))
@@ -643,6 +643,26 @@ class StereoTest(unittest.TestCase):
 
     def test_mk3d_is_not_a_3d_token(self):
         self.assertIsNone(format_3d("/media/Movies/Anything (2020).mk3d"))
+
+    def test_the_reported_format_is_the_filenames_then_the_probes(self):
+        """`FFProbeVideoInfo`: `Video3DFormat ??= mediaInfo.Video3DFormat`,
+        and `ProbeResultNormalizer` sets that to FullSideBySide for a
+        `stereo_mode` of exactly `left_right` and for nothing else. Measured:
+        the hsbs file, tagged left_right, stays HalfSideBySide; the tokenless
+        `.mk3d`, packed half-width, comes back FullSideBySide."""
+        for row in libraries.STEREO_MOVIES:
+            with self.subTest(file=row["file"]):
+                probe = ("FullSideBySide"
+                         if generate.STEREO_MODES[row["layout"]] == "left_right"
+                         else None)
+                self.assertEqual(row["format3d"] or probe,
+                                 row.get("reported", row["format3d"]))
+        mk3d = next(r for r in libraries.STEREO_MOVIES
+                    if r["file"].endswith(".mk3d"))
+        self.assertEqual("hsbs", mk3d["layout"],
+                         "the .mk3d is the case where the probe's label is "
+                         "wrong; packed full-width it would be right and "
+                         "test nothing")
 
     def test_the_packed_frame_is_the_layouts_shape(self):
         w, h = libraries.STEREO_EYE

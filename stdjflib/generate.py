@@ -48,7 +48,8 @@ MUXERS = {
     "mkv": "matroska",
     # Matroska's own extension for stereoscopic video. Jellyfin lists it as a
     # video extension and nothing more: no `Format3DRules` token is "mk3d",
-    # so the extension alone does not make an item 3D.
+    # so the extension alone does not make an item 3D. The `stereo_mode` tag
+    # does, when it is `left_right` — see `libraries.STEREO_MOVIES`.
     "mk3d": "matroska",
     "ts": "mpegts",
     "m2ts": "mpegts",

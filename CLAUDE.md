@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (563 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (564 tests,
 a few seconds, no ffmpeg; most of it is `test_naming.py`'s restated
 bracket expression backtracking, as the server's does). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
@@ -1000,8 +1000,9 @@ without `nfo.PATH_NAMED_MOVIE_FIELDS` / `PATH_NUMBERED_EPISODE_FIELDS` /
 `PATH_NUMBERED_SEASON_FIELDS`. `premiered` is on the movie list because
 `BaseNfoParser` sets `ProductionYear ??= releaseDate.Year` from it. The
 manifest records the omitted fields and `verify.check_naming` re-reads every
-such NFO. From source, not yet measured: with no title, `MergeData` keeps
-the resolver's Name, because it refuses a blank incoming one.
+such NFO. Measured on master `4ed6ac128a` (13.0.0): every one of these items
+comes back `LockData` true with the path's name, year and numbers —
+`MergeData` refuses a blank incoming Name and the backfill keeps the rest.
 
 **`CleanStrings` truncates a title that contains a junk token.** The list
 (`dvd`, `proper`, `se`, `ts`, `dc`, `bd`, `fs`, ...) is matched against the
@@ -1010,26 +1011,43 @@ whole name with `(.+?)<delimiter><token>(?=<delimiter>|$)`, so `The DVD Club
 runs *first* and keeps only what precedes the year, so junk after a year
 never reaches `CleanStrings`. Nothing turns dots into spaces. And a movie
 alone in its folder is named after the **folder, uncleaned**
-(`MovieResolver.FindMovie`), while its year still comes from the file. Read
-from source; `docs/COVERAGE_GAPS.md` §22 has the table to measure.
+(`MovieResolver.FindMovie`), while its year still comes from the file.
+Measured on master `4ed6ac128a` (13.0.0), all five rows and `A.Proper.Movie`
+exactly as stated; `docs/COVERAGE_GAPS.md` §22 has the table.
 
 **Episode expressions see the whole path, and they collide.** The two date
 rules, `([0-9]+)-([0-9]+)`, the bracket rule and the anime rule are not
-anchored to the filename, so a library root containing `[x]` or
-`2020-01-01` can change an episode's number. A show whose name starts with
+anchored to the filename, so a directory *above the library* can change an
+episode's number. Measured: under a parent called `lib 12-34`, a bracketed
+episode came back S12E34; under `2020-01-01`, eight of `Many Spellings
+Show`'s fourteen files lost their numbers and merged into one episode with
+eight versions. A show whose name starts with
 `Episode` switches off the `Foo Bar 889` rule (`(?![Ee]pisode)`). Two
 `part.N` files of one name are stacked into one item by `StackResolver`
 before any episode parsing. `tests/test_naming.py` restates all of it and
 runs every fixture under two roots. Add a spelling there first.
 `docs/COVERAGE_GAPS.md` §21 lists the spellings the plan wanted that do not
-parse.
+parse, each measured. `Bracket Anime Show`, with no season anywhere, lands
+in a virtual `Season Unknown` with no `IndexNumber`, and its episodes have
+no `ParentIndexNumber` at all.
 
-**`Video3DFormat` is the filename's, and `.mk3d` is not 3D.**
-`Format3DParser` tokenises the path on `( ) - . _ [ ]` and space, and the
-probe never reads Matroska's `StereoMode`, so the `.mk3d` fixture should
-resolve as 2D. The frames are still packed for real (`Video.stereo`) and
-tagged. `mvc` has no fixture because nothing in ffmpeg encodes MVC, and a
-file called mvc that is not would misrepresent its own stream.
+**`Video3DFormat` is the filename's first and the probe's second, and the
+probe only knows one answer.** `Format3DParser` tokenises the path on
+`( ) - . _ [ ]` and space; where that finds nothing, `ProbeResultNormalizer`
+maps a `stereo_mode` of exactly `left_right` to `FullSideBySide`
+(`FFProbeVideoInfo` assigns it with `??=`). Matroska cannot say half, so
+the `.mk3d` fixture — half-width packed, no token — comes back
+**`FullSideBySide`**, measured on master `4ed6ac128a` (13.0.0), and the
+four tokened files come back as their tokens say. The extension itself
+means nothing. `mvc` has no fixture because nothing in ffmpeg encodes MVC,
+and a file called mvc that is not would misrepresent its own stream.
+
+**A `.disc` stub is never refused by the server.** `IsPlaceHolder` true and
+`VideoType` Dvd/BluRay/VideoFile come back exactly as `DISC_STUBS` says, but
+`PlaybackInfo` answers 200 with direct play allowed and no `ErrorCode`, and
+a static stream of a vhs or tokenless stub serves the stub's XML as
+`application/octet-stream` (a Dvd stub is 400, a BluRay one 404). Measured
+on the same build; the client has to check `IsPlaceHolder`.
 
 ## Jellyfin server gotchas
 

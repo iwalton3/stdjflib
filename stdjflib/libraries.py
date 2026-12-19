@@ -706,12 +706,13 @@ def build_movies(root: str, cfg) -> list[dict]:
 # (`nfo.PATH_NAMED_MOVIE_FIELDS`), so the name and year on screen are
 # `VideoResolver`'s and nothing else's.
 #
-# `name` and `year` are what the server should report, worked out from
-# `NamingOptions.CleanDateTimes` and `CleanStrings` by hand. They are restated
+# `name` and `year` are what the server reports — worked out from
+# `NamingOptions.CleanDateTimes` and `CleanStrings` by hand, then measured
+# on a source build of master `4ed6ac128a` (reports 13.0.0), all five exact. They are restated
 # as regexes in `tests/test_naming.py`, which holds each row to them — a row
 # that stopped parsing the way it says is a fixture testing something else.
 #
-# Two things worth knowing before adding a row, both read from source:
+# Two things worth knowing before adding a row, both measured:
 #
 # * `CleanDateTimes` runs first and keeps only what is *before* the year, so
 #   every junk token after a year is gone before `CleanStrings` sees the name.
@@ -732,7 +733,7 @@ RELEASE_NAMES = [
      "plot": "A scene release name, loose in the library: dots for spaces, "
              "then year, resolution, source, codec and a release group. The "
              "year is found and everything after it is thrown away, so the "
-             "name should be the four words before it — still dotted, because "
+             "name is the four words before it — still dotted, because "
              "nothing in the server turns dots back into spaces. The NFO "
              "deliberately carries no title and no year."},
     {"key": "release-folder",
@@ -741,11 +742,10 @@ RELEASE_NAMES = [
      "name": "The.Release.Group.Folder.2020.1080p.BluRay.x264-GRP",
      "year": 2020,
      "plot": "The same scene name, this time as a folder holding one file of "
-             "the same name. Read from the server's source rather than "
-             "measured: a movie alone in its folder is named after the "
+             "the same name. A movie alone in its folder is named after the "
              "folder, verbatim and uncleaned, so the whole release name — "
-             "resolution, codec, group and all — should be the title, while "
-             "the year still comes from parsing the file. The NFO carries no "
+             "resolution, codec, group and all — is the title, while the "
+             "year still comes from parsing the file. The NFO carries no "
              "title and no year."},
     {"key": "release-bracketed",
      "file": "Bracketed Release Movie (2021) [1080p] [x265].mkv",
@@ -771,7 +771,7 @@ RELEASE_NAMES = [
      "plot": "A trap, and named for what it does. 'dvd' is on the server's "
              "junk-token list, and the list is applied to the title as well "
              "as to what follows it — so a film whose title contains DVD as "
-             "a word is cut off there, and this one should come back called "
+             "a word is cut off there, and this one comes back called "
              "'The'. That is the server's behaviour, not a mistake in this "
              "library; the NFO carries no title precisely so it is visible."},
 ]
@@ -819,7 +819,16 @@ def _release_names(root: str, cfg) -> list[dict]:
 # are packed honestly anyway — `Video.stereo` — so a player that does unpack
 # them gets the shape it was promised.
 #
-# `format3d` is the `Video3DFormat` the server should report, or None.
+# There is one second source, and it only fills a gap: the probe
+# (`ProbeResultNormalizer`) maps the first video stream's `stereo_mode` tag
+# to `FullSideBySide` when it is exactly `left_right`, and `FFProbeVideoInfo`
+# assigns that with `??=`, so a filename token always wins. Matroska has no
+# half/full distinction in `StereoMode`, so a half-width side-by-side file
+# with no token comes back labelled *Full*.
+#
+# `format3d` is what `Format3DParser` makes of the filename, or None;
+# `reported` is the `Video3DFormat` the server reports, where that differs.
+# Measured on a source build of master `4ed6ac128a` (reports 13.0.0).
 #
 # Not here, on purpose:
 #
@@ -850,14 +859,15 @@ STEREO_MOVIES = [
      "plot": "Full-height top-and-bottom 3D, bare 'ftab'. The frame is "
              "twice an eye's height, so it is taller than it is wide."},
     {"key": "stereo-mk3d", "file": "Matroska Stereo Extension (2020).mk3d",
-     "layout": "hsbs", "format3d": None,
-     "plot": "A real side-by-side 3D file with Matroska's own 3D extension "
-             "and its StereoMode set, and no 3D token in the name. Read from "
-             "source: '.mk3d' is on the server's list of video extensions and "
-             "on nothing else — no Format3DRules token is 'mk3d' and the "
-             "probe does not read StereoMode — so this should resolve as an "
-             "ordinary 2D video. Anything that shows it as 3D got that from "
-             "the file, not from Jellyfin."},
+     "layout": "hsbs", "format3d": None, "reported": "FullSideBySide",
+     "plot": "A half-width side-by-side 3D file with Matroska's own 3D "
+             "extension and its StereoMode set to left-right, and no 3D "
+             "token in the name. The extension means nothing to the server; "
+             "the StereoMode tag does — the probe reads left-right and "
+             "reports Full Side By Side, because Matroska's StereoMode has "
+             "no way to say half. The frame is 640 wide, two squeezed eyes, "
+             "so a player that trusts the label gets two 320x360 eyes and is "
+             "never told to stretch them back to 16:9."},
 ]
 
 # An eye's size. The packed frame is derived from it per layout.
@@ -889,7 +899,8 @@ def _stereo_movies(root: str, cfg) -> list[dict]:
             artwork.sidecar_images(media, key, title, cfg,
                                    kinds=artwork.SETS["movie"])
         made.append({"library": "Movies", "key": key, "path": media,
-                     "expect": {"format3d": row["format3d"]},
+                     "expect": {"format3d": row.get("reported",
+                                                    row["format3d"])},
                      "stereo": {"layout": row["layout"], "width": width,
                                 "height": height,
                                 "mode": generate.STEREO_MODES[row["layout"]]}})
@@ -906,6 +917,17 @@ def _stereo_movies(root: str, cfg) -> list[dict]:
 # `IsPlaceHolder` true, and `VideoType` Dvd or BluRay where the stub type is
 # one of those two, VideoFile otherwise. A token on no list still makes a
 # stub — `TryResolveFile` returns true either way — just one with no type.
+#
+# Nothing refuses to play one. Measured on a source build of master
+# `4ed6ac128a` (reports 13.0.0): `PlaybackInfo` answers 200 with no
+# `ErrorCode`, one media source of container `disc` with no streams and no
+# runtime, and direct play, direct stream and transcoding all `true`.
+# `IsPlaceHolder` is read by the image, probe and trickplay providers and by
+# no playback path. What a static `/Videos/{id}/stream` then does depends on
+# `VideoType`: a Dvd stub is 400 and a BluRay one 404 (the server opens the
+# path as a disc *folder* and it is a file), and every other stub is 200,
+# `application/octet-stream`, serving the `<discstub>` XML as the video. A
+# client has to look at `IsPlaceHolder` itself.
 #
 # The contents are Kodi's `<discstub>`, which Jellyfin never opens: the
 # server needs nothing but the name, and the file says what it is to a human.
@@ -951,8 +973,9 @@ def _disc_stubs(root: str, cfg) -> list[dict]:
         path = os.path.join(root, disc_stub_name(token, title))
         plot = (f"A placeholder for a film that is not on the server: a "
                 f".disc stub whose token is '{token}', which Jellyfin maps to "
-                f"stub type '{stub_type}'. It should be listed, marked as a "
-                f"placeholder, and refuse to play." if token else
+                f"stub type '{stub_type}'. It is listed and marked as a "
+                f"placeholder, and the server does not refuse to play it — "
+                f"a client has to." if token else
                 "A .disc stub with no token at all. It is still a "
                 "placeholder — the resolver accepts any .disc — just one "
                 "with no stub type.")
@@ -1405,10 +1428,10 @@ SHOWS = [
                 "an absolute episode number, and bracketed tags — two "
                 "spellings of it, with and without brackets around the show "
                 "and number. No season folder and no season in any name, and "
-                "the NFOs carry no numbers either. Read from the server's "
-                "source, not yet measured: with nothing anywhere giving a "
-                "season, these episodes should land in a season with no "
-                "number at all, which the server calls Season Unknown.",
+                "the NFOs carry no numbers either. With nothing anywhere "
+                "giving a season, every episode lands in a virtual season "
+                "with no number at all, which the server calls Season "
+                "Unknown, and the episodes have no season number either.",
     },
 ]
 
@@ -1443,7 +1466,7 @@ EPISODE_SPELLINGS = [
     ("{show}.pt.16", None, 16, None),
 ]
 
-# The "season-folders" show: (folder name, the season it should parse to).
+# The "season-folders" show: (folder name, the season it parses to).
 # Episodes inside are `Episode N`, which carries no season, so the folder is
 # the only source. Restated against `SeasonPathParser` in `test_naming.py`.
 SEASON_FOLDER_SPELLINGS = [
@@ -1602,7 +1625,7 @@ def build_shows(root: str, cfg) -> list[dict]:
 
             `numbers=False` is for an episode whose filename is the fixture:
             its NFO leaves out `nfo.PATH_NUMBERED_EPISODE_FIELDS`, and
-            `expect` — what the server should parse out of the name — goes
+            `expect` — what the server parses out of the name — goes
             into the manifest beside it, for `verify` and for anything that
             compares a server against this library.
             """
