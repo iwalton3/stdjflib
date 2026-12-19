@@ -36,10 +36,167 @@ class Video:
         return f"{self.width}x{self.height} {self.fps}fps {self.pix_fmt}"
 
 
+# ffmpeg's own channel names for each layout, in the order ffmpeg lays the
+# channels out -- `ffmpeg -layouts`, restated rather than queried so a recipe
+# can be checked without ffmpeg. Six channels can be 5.1, 5.1(side), 6.0 or
+# hexagonal, and seven or eight have the same problem, which is why a track
+# names its layout and derives its channel count rather than the other way
+# round.
+LAYOUTS: dict[str, tuple[str, ...]] = {
+    "mono": ("FC",),
+    "stereo": ("FL", "FR"),
+    "2.1": ("FL", "FR", "LFE"),
+    "3.0": ("FL", "FR", "FC"),
+    "3.0(back)": ("FL", "FR", "BC"),
+    "4.0": ("FL", "FR", "FC", "BC"),
+    "quad": ("FL", "FR", "BL", "BR"),
+    "quad(side)": ("FL", "FR", "SL", "SR"),
+    "3.1": ("FL", "FR", "FC", "LFE"),
+    "5.0": ("FL", "FR", "FC", "BL", "BR"),
+    "5.0(side)": ("FL", "FR", "FC", "SL", "SR"),
+    "4.1": ("FL", "FR", "FC", "LFE", "BC"),
+    "5.1": ("FL", "FR", "FC", "LFE", "BL", "BR"),
+    "5.1(side)": ("FL", "FR", "FC", "LFE", "SL", "SR"),
+    "6.0": ("FL", "FR", "FC", "BC", "SL", "SR"),
+    "hexagonal": ("FL", "FR", "FC", "BL", "BR", "BC"),
+    "6.1": ("FL", "FR", "FC", "LFE", "BC", "SL", "SR"),
+    "6.1(back)": ("FL", "FR", "FC", "LFE", "BL", "BR", "BC"),
+    "7.0": ("FL", "FR", "FC", "BL", "BR", "SL", "SR"),
+    "7.1": ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"),
+    "7.1(wide)": ("FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC"),
+    "7.1(wide-side)": ("FL", "FR", "FC", "LFE", "FLC", "FRC", "SL", "SR"),
+}
+
+# What ffmpeg's `av_channel_layout_default` picks for a bare channel count,
+# which is what `-ac N` used to mean. A track built from `channels=` alone
+# starts here and falls back to the encoder's own spelling below.
+DEFAULT_LAYOUTS = {1: "mono", 2: "stereo", 3: "2.1", 4: "4.0", 5: "5.0",
+                   6: "5.1", 7: "6.1", 8: "7.1"}
+
+# The layouts each encoder both accepts *and* reads back as themselves.
+# Measured with ffmpeg 9.1 and jellyfin-ffmpeg 7.1.1: encode with
+# `-ch_layout`, ffprobe the result. Where they differ the table keeps what
+# both agree on.
+# Accepting is not enough, because several encoders take a layout their
+# bitstream cannot express and write the nearest one it can:
+#
+#   * AC-3 and E-AC-3 have no back/side distinction -- 5.1 comes back as
+#     5.1(side), quad as quad(side), 5.0 as 5.0(side) -- and refuse anything
+#     past six channels ("Specified channel layout '7.1' is not supported").
+#   * AAC's channel configurations fold the other way: 5.1(side) comes back
+#     5.1, quad(side) quad, 6.0 hexagonal, 6.1 6.1(back), 7.1(wide-side)
+#     7.1(wide) -- with ffmpeg 9.1. With jellyfin-ffmpeg 7.1.1 every one of
+#     those comes back "unknown" instead.
+#   * TrueHD and DTS accept only the side spellings of 5.0 and 5.1.
+#   * Opus (channel mapping family 1) and ALAC each have one fixed layout per
+#     channel count, and refuse the rest.
+#
+# An encoder missing here is not checked. PCM is missing on purpose: it
+# takes every layout, and whether the layout survives is the container's
+# business (`verify.layout_recorded`).
+ENCODER_LAYOUTS: dict[str, tuple[str, ...]] = {
+    # ffmpeg 9.1's AAC encoder also round-trips hexagonal, 6.1(back), 7.0
+    # and 7.1(wide); jellyfin-ffmpeg 7.1.1's writes all four so that *any*
+    # ffprobe reports the layout as "unknown". Left out so a library means the
+    # same thing whichever ffmpeg built it -- FLAC carries those layouts.
+    "aac": ("mono", "stereo", "2.1", "3.0", "3.0(back)", "4.0", "quad",
+            "5.0", "5.1", "7.1"),
+    # Not in the ffmpeg this was measured with. Restated from AAC, which
+    # shares the channel configurations, and unmeasured.
+    "libfdk_aac": ("mono", "stereo", "3.0", "4.0", "5.0", "5.1", "7.1"),
+    "ac3": ("mono", "stereo", "2.1", "3.0", "3.0(back)", "4.0", "quad(side)",
+            "5.0(side)", "5.1(side)"),
+    "eac3": ("mono", "stereo", "2.1", "3.0", "3.0(back)", "4.0", "quad(side)",
+             "5.0(side)", "5.1(side)"),
+    "truehd": ("mono", "stereo", "2.1", "3.0", "4.0", "5.0(side)",
+               "5.1(side)"),
+    "dca": ("mono", "stereo", "quad(side)", "5.0(side)", "5.1(side)"),
+    "flac": tuple(LAYOUTS),
+    "alac": ("mono", "stereo", "3.0", "4.0", "5.0", "5.1", "6.1(back)",
+             "7.1(wide)"),
+    "libopus": ("mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1", "7.1"),
+    # Measured with jellyfin-ffmpeg 7.1.1 (Homebrew's 9.1 has no libvorbis):
+    # 2.1 comes back 3.0, 4.0 quad, 5.1(side) 5.1.
+    "libvorbis": ("mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1",
+                  "7.1"),
+    "mp2": ("mono", "stereo"),
+    "libmp3lame": ("mono", "stereo"),
+    "wmav2": ("mono", "stereo"),
+}
+
+# Sample rates, for the encoders that restrict them (`ffmpeg -h encoder=`).
+# Opus is the odd one: libopus *accepts* 8, 12, 16 and 24 kHz, but an Opus
+# stream always decodes at 48 kHz and ffprobe -- so Jellyfin -- reports
+# 48000 whatever went in. A recipe asking for less would be a file that
+# claims a rate no reader can see, so only 48000 is listed.
+ENCODER_RATES: dict[str, tuple[int, ...]] = {
+    "aac": (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000,
+            12000, 11025, 8000, 7350),
+    "ac3": (48000, 44100, 32000),
+    "eac3": (48000, 44100, 32000),
+    "truehd": (44100, 48000, 88200, 96000, 176400, 192000),
+    "dca": (8000, 16000, 32000, 11025, 22050, 44100, 12000, 24000, 48000),
+    "mp2": (44100, 48000, 32000, 22050, 24000, 16000),
+    "libmp3lame": (44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000,
+                   8000),
+    "libopus": (48000,),
+}
+
+# Sample formats an encoder can be asked for, where it offers a choice.
+# Everything else takes what ffmpeg negotiates.
+ENCODER_SAMPLE_FMTS: dict[str, tuple[str, ...]] = {
+    "flac": ("s16", "s32"),
+    "alac": ("s16p", "s32p"),
+}
+
+# The bit depth Jellyfin reports for a track: `ProbeResultNormalizer` takes
+# ffprobe's `bits_per_sample` and falls back to `bits_per_raw_sample`. Lossy
+# codecs have neither, so None. FLAC and ALAC fed from a float source pick
+# their 32-bit sample format and write 24 bits into it -- *24*, not 32: a
+# 32-bit FLAC needs `-strict -2` -- and 16 only when asked for s16.
+PCM_BIT_DEPTH = {"pcm_u8": 8, "pcm_s16le": 16, "pcm_s24le": 24,
+                 "pcm_s32le": 32, "pcm_f32le": 32, "pcm_f64le": 64}
+
+
+def _bit_depth(encoder: str, sample_fmt: str | None) -> int | None:
+    if encoder in PCM_BIT_DEPTH:
+        return PCM_BIT_DEPTH[encoder]
+    if encoder in ("flac", "alac"):
+        return 16 if sample_fmt in ("s16", "s16p") else 24
+    if encoder == "truehd":
+        # The decoder always hands back s32 holding 24 bits, whatever the
+        # encoder was given.
+        return 24
+    return None
+
+
+def default_layout(channels: int, encoder: str) -> str:
+    """The layout a bare channel count means for this encoder.
+
+    ffmpeg's default for the count, unless the encoder would write that
+    layout as something else -- then the encoder's own spelling with the
+    same count, which is what `-ac N` silently produced.
+    """
+    base = DEFAULT_LAYOUTS.get(channels)
+    allowed = ENCODER_LAYOUTS.get(encoder)
+    if allowed is None or base in allowed:
+        if base is None:
+            raise ValueError(f"no default layout for {channels} channels")
+        return base
+    for layout in allowed:
+        if len(LAYOUTS[layout]) == channels:
+            return layout
+    # Nothing fits; let the encoder check report it.
+    return base or f"{channels}c"
+
+
 @dataclasses.dataclass(frozen=True)
 class Audio:
     encoder: str = "aac"
-    channels: int = 2
+    # Either may be given; the other is derived. `layout` is the real one --
+    # `channels` stays a field so code that reads or builds a track by count
+    # keeps working, and a count alone resolves through `default_layout`.
+    channels: int = 0
     rate: int = 48000
     lang: str = "eng"
     title: str = ""
@@ -50,6 +207,30 @@ class Audio:
     # Jellyfin attaches it as an external audio stream, which it never
     # direct-plays: selecting one always transcodes (`AudioIsExternal`).
     external: bool = False
+    layout: str = ""
+    # Passed to the encoder as `-sample_fmt`; None takes ffmpeg's choice.
+    sample_fmt: str | None = None
+
+    def __post_init__(self):
+        layout, channels = self.layout, self.channels
+        if not layout:
+            layout = default_layout(channels or 2, self.encoder)
+        if layout not in LAYOUTS:
+            raise ValueError(f"unknown channel layout {layout!r}")
+        if channels and channels != len(LAYOUTS[layout]):
+            raise ValueError(f"{layout} has {len(LAYOUTS[layout])} channels, "
+                             f"not {channels}")
+        object.__setattr__(self, "layout", layout)
+        object.__setattr__(self, "channels", len(LAYOUTS[layout]))
+
+    @property
+    def channel_names(self) -> tuple[str, ...]:
+        return LAYOUTS[self.layout]
+
+    @property
+    def bit_depth(self) -> int | None:
+        """What Jellyfin should report as this track's BitDepth."""
+        return _bit_depth(self.encoder, self.sample_fmt)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -264,9 +445,11 @@ def _audio_codecs() -> list[Recipe]:
          "AAC-LC stereo — the baseline every client direct-plays."),
         ("a-aac-51", "AAC 5.1", Audio(encoder="aac", channels=6), "minimal",
          "AAC 5.1. Channel-count handling without a codec change."),
-        ("a-ac3-51", "AC-3 5.1", Audio(encoder="ac3", channels=6), "minimal",
-         "Dolby Digital 5.1 — the common case for passthrough to a receiver."),
-        ("a-eac3-51", "E-AC-3 5.1", Audio(encoder="eac3", channels=6), "minimal",
+        ("a-ac3-51", "AC-3 5.1", Audio(encoder="ac3", layout="5.1(side)"), "minimal",
+         "Dolby Digital 5.1 — the common case for passthrough to a receiver. "
+         "AC-3 has no back/side distinction, so its 5.1 is 5.1(side)."),
+        ("a-eac3-51", "E-AC-3 5.1", Audio(encoder="eac3", layout="5.1(side)"),
+         "minimal",
          "Dolby Digital Plus 5.1. Streaming's default; many devices claim it and "
          "then stutter."),
         # Not E-AC-3: ffmpeg's encoder caps at 5.1 and rejects a 7.1 layout
@@ -279,13 +462,16 @@ def _audio_codecs() -> list[Recipe]:
         # case instead, which is the one a client can actually be handed.
         ("a-flac-71", "FLAC 7.1", Audio(encoder="flac", channels=8), "full",
          "Lossless eight-channel FLAC — large, and legal only in a few containers."),
-        ("a-dts-51", "DTS 5.1", Audio(encoder="dca", channels=6), "standard",
+        ("a-dts-51", "DTS 5.1", Audio(encoder="dca", layout="5.1(side)"), "standard",
          "DTS Coherent Acoustics. ffmpeg's encoder is experimental, which is why "
          "this file needs -strict -2 to build."),
-        ("a-truehd-51", "TrueHD 5.1", Audio(encoder="truehd", channels=6), "standard",
+        ("a-truehd-51", "TrueHD 5.1", Audio(encoder="truehd", layout="5.1(side)"),
+         "standard",
          "Dolby TrueHD, lossless. Enormous, passthrough-only in practice."),
         ("a-flac-stereo", "FLAC 2.0", Audio(encoder="flac", channels=2), "minimal",
-         "Lossless FLAC stereo in a video container."),
+         "Lossless FLAC stereo in a video container. 24-bit: fed from a float "
+         "source, ffmpeg's FLAC encoder picks its s32 sample format and writes "
+         "24 bits into it, so the BitDepth to expect is 24, not 32."),
         ("a-flac-51", "FLAC 5.1", Audio(encoder="flac", channels=6), "standard",
          "Multichannel FLAC — legal, uncommon, and a frequent parser surprise."),
         ("a-opus-stereo", "Opus 2.0", Audio(encoder="libopus", channels=2), "minimal",
@@ -313,6 +499,175 @@ def _audio_codecs() -> list[Recipe]:
         container = "mkv"
         if audio.encoder == "alac":
             container = "mp4"
+        out.append(Recipe(key=key, title=title, notes=notes, tier=tier,
+                          container=container, audios=(audio,), **common))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Audio streams: channel layouts, sample rates, bit depths
+# --------------------------------------------------------------------------
+#
+# What Jellyfin does with each of these was measured on a source build of
+# master 4ed6ac128a -- docs/COVERAGE_GAPS.md §28-§30 has the numbers. Two
+# rules from `ProbeResultNormalizer` shape the notes below:
+# `ParseChannelLayout` keeps only what comes before a `(`, so 5.1 and
+# 5.1(side) both arrive as "5.1" and 7.1(wide) as "7.1"; and BitDepth is
+# ffprobe's `bits_per_sample`, falling back to `bits_per_raw_sample`.
+
+_STRIPPED = ("Jellyfin stores the layout with its parenthetical cut off "
+             "(ParseChannelLayout), so this one arrives as '{short}' -- "
+             "the same string as {twin}, which is a different speaker set.")
+
+
+def _channel_layouts() -> list[Recipe]:
+    common = dict(group="Channel Layouts", duration=10,
+                  video=Video(width=854, height=480, bitrate="800k"))
+    specs = [
+        # key, title, encoder, layout, tier, notes
+        ("ch-aac-21", "AAC 2.1", "aac", "2.1", "minimal",
+         "Three channels with an LFE and no centre. ffmpeg's default for "
+         "three channels, and the one a 'stereo plus sub' soundbar reports."),
+        ("ch-ac3-21", "AC-3 2.1", "ac3", "2.1", "standard",
+         "Dolby Digital 2/0 with the LFE flag set."),
+        ("ch-aac-30", "AAC 3.0", "aac", "3.0", "standard",
+         "Left, right and centre, no LFE. Three channels that are not 2.1, "
+         "so a client that draws a layout from the count draws it wrong."),
+        ("ch-ac3-30", "AC-3 3.0", "ac3", "3.0", "standard",
+         "Dolby Digital 3/0."),
+        ("ch-opus-30", "Opus 3.0", "libopus", "3.0", "standard",
+         "Opus channel mapping family 1, three channels. Jellyfin's RFC 7845 "
+         "downmix has a pan filter for 3.0, and uses it on this file."),
+        ("ch-aac-quad", "AAC Quad", "aac", "quad", "standard",
+         "Four channels as two front and two back -- not 4.0, which is "
+         "three front and one back. Jellyfin reports it as 'quad' and its "
+         "RFC 7845 downmix uses the quad pan filter on it."),
+        ("ch-ac3-40", "AC-3 4.0", "ac3", "4.0", "standard",
+         "Dolby Digital 3/1: front left, right, centre and one back centre."),
+        ("ch-flac-40", "FLAC 4.0", "flac", "4.0", "standard",
+         "Lossless 4.0, carried by FLAC's channel mask."),
+        ("ch-aac-50", "AAC 5.0", "aac", "5.0", "standard",
+         "5.1 without the LFE."),
+        ("ch-ac3-50-side", "AC-3 5.0(side)", "ac3", "5.0(side)", "standard",
+         "Dolby Digital 3/2 without LFE. " + _STRIPPED.format(
+             short="5.0", twin="AAC 5.0")),
+        ("ch-eac3-50-side", "E-AC-3 5.0(side)", "eac3", "5.0(side)", "standard",
+         "Dolby Digital Plus 3/2 without LFE."),
+        ("ch-opus-50", "Opus 5.0", "libopus", "5.0", "standard",
+         "Opus mapping family 1, five channels."),
+        ("ch-flac-51-back", "FLAC 5.1 (back)", "flac", "5.1", "minimal",
+         "FLAC 5.1 with back surrounds. Half of a pair with FLAC 5.1(side): "
+         "identical but for BL/BR against SL/SR, which reaches Jellyfin as "
+         "the same 'ChannelLayout: 5.1'."),
+        ("ch-flac-51-side", "FLAC 5.1 (side)", "flac", "5.1(side)", "minimal",
+         "FLAC 5.1 with side surrounds. " + _STRIPPED.format(
+             short="5.1", twin="FLAC 5.1 (back)")),
+        ("ch-flac-hexagonal", "FLAC Hexagonal", "flac", "hexagonal",
+         "standard",
+         "Six channels that are not 5.1: no LFE, and a back centre. Jellyfin "
+         "has no RFC 7845 filter for it, so that downmix falls back to "
+         "ffmpeg's own (-ac 2)."),
+        ("ch-flac-60", "FLAC 6.0", "flac", "6.0", "standard",
+         "Six channels, front centre, back centre and sides, no LFE. ffprobe "
+         "reads it back as 6.0; AAC would have turned it into hexagonal."),
+        ("ch-flac-61-back", "FLAC 6.1(back)", "flac", "6.1(back)", "standard",
+         "Seven channels with back surrounds and a back centre. "
+         + _STRIPPED.format(short="6.1", twin="Opus 6.1")
+         + " With the RFC 7845 downmix it gets the 6.1 filter, which indexes "
+         "channels in 6.1 order: the back-left goes to both sides as a "
+         "back-centre and the back-right lands mostly in the left channel."),
+        ("ch-opus-61", "Opus 6.1", "libopus", "6.1", "standard",
+         "Opus mapping family 1, seven channels: FL FR FC LFE BC SL SR."),
+        ("ch-flac-61", "FLAC 6.1", "flac", "6.1", "standard",
+         "Lossless 6.1, the same speaker set as Opus 6.1."),
+        ("ch-opus-71", "Opus 7.1", "libopus", "7.1", "standard",
+         "Opus mapping family 1, eight channels."),
+        ("ch-flac-71-wide", "FLAC 7.1(wide)", "flac", "7.1(wide)", "standard",
+         "7.1 with front-left-of-centre and front-right-of-centre instead of "
+         "sides. " + _STRIPPED.format(short="7.1", twin="AAC 7.1")
+         + " With the RFC 7845 downmix it gets the 7.1 filter, which mixes the "
+         "front-of-centre pair in at side-surround weight with cross-feed."),
+        ("ch-alac-71-wide", "ALAC 7.1(wide)", "alac", "7.1(wide)", "standard",
+         "ALAC's only eight-channel layout is 7.1(wide); it refuses 7.1."),
+    ]
+    out = []
+    for key, title, encoder, layout, tier, notes in specs:
+        container = "mp4" if encoder == "alac" else "mkv"
+        out.append(Recipe(key=key, title=title, notes=notes, tier=tier,
+                          container=container,
+                          audios=(Audio(encoder=encoder, layout=layout),),
+                          **common))
+    return out
+
+
+def _sample_rates() -> list[Recipe]:
+    common = dict(group="Sample Rates", duration=10,
+                  video=Video(width=854, height=480, bitrate="800k"))
+    low = ("A rate below what most device profiles list, so a profile with "
+           "an AudioSampleRate condition answers AudioSampleRateNotSupported "
+           "for it -- once the request names the track (AudioStreamIndex and "
+           "MediaSourceId): it is not flagged default, and Jellyfin checks "
+           "only default tracks otherwise.")
+    specs = [
+        ("sr-aac-8k", "AAC 8 kHz", Audio(encoder="aac", rate=8000), "standard",
+         "Telephone-band AAC. " + low),
+        ("sr-aac-11k", "AAC 11.025 kHz", Audio(encoder="aac", rate=11025),
+         "standard", "AAC at a quarter of CD rate. " + low),
+        ("sr-aac-16k", "AAC 16 kHz", Audio(encoder="aac", rate=16000),
+         "standard", "Wideband-speech AAC. " + low),
+        ("sr-aac-22k", "AAC 22.05 kHz", Audio(encoder="aac", rate=22050),
+         "minimal", "AAC at half CD rate. " + low),
+        ("sr-mp3-22k", "MP3 22.05 kHz", Audio(encoder="libmp3lame",
+                                              rate=22050),
+         "standard", "MPEG-2 Layer III -- the low-rate MP3 that old podcast "
+         "and voice files are."),
+        ("sr-mp2-32k", "MP2 32 kHz", Audio(encoder="mp2", rate=32000),
+         "standard", "MPEG-1 Layer II at 32 kHz, the broadcast rate."),
+        ("sr-ac3-32k", "AC-3 32 kHz", Audio(encoder="ac3", rate=32000),
+         "standard", "Dolby Digital at 32 kHz, legal and rarely seen."),
+        ("sr-flac-88k", "FLAC 88.2 kHz", Audio(encoder="flac", rate=88200),
+         "standard", "Twice CD rate, the high-resolution rate for music "
+         "mastered at 44.1."),
+        ("sr-flac-96k", "FLAC 96 kHz", Audio(encoder="flac", rate=96000),
+         "minimal", "The common high-resolution rate. Past a 48 kHz device "
+         "limit, so it transcodes where the profile caps the rate and the "
+         "request names the track."),
+        ("sr-flac-192k", "FLAC 192 kHz", Audio(encoder="flac", rate=192000),
+         "standard", "The highest rate anything ships at."),
+        ("sr-pcm-96k", "PCM 96 kHz", Audio(encoder="pcm_s24le", rate=96000),
+         "standard", "Uncompressed 24-bit 96 kHz PCM."),
+        ("sr-pcm-192k", "PCM 192 kHz", Audio(encoder="pcm_s24le", rate=192000),
+         "standard", "Uncompressed 24-bit 192 kHz PCM, about 1 MB a second."),
+    ]
+    return [Recipe(key=key, title=title, notes=notes, tier=tier,
+                   audios=(audio,), **common)
+            for key, title, audio, tier, notes in specs]
+
+
+def _bit_depths() -> list[Recipe]:
+    common = dict(group="Bit Depths", duration=10,
+                  video=Video(width=854, height=480, bitrate="800k"))
+    specs = [
+        ("bd-pcm-u8", "PCM 8-bit unsigned", Audio(encoder="pcm_u8"),
+         "standard", "8-bit unsigned PCM, the only unsigned format here. "
+         "BitDepth 8."),
+        ("bd-pcm-s32", "PCM 32-bit integer", Audio(encoder="pcm_s32le"),
+         "standard", "32-bit integer PCM. BitDepth 32, which is past what a "
+         "24-bit device profile allows. Make that condition optional: lossy "
+         "tracks have no BitDepth, and a required one fails them all."),
+        ("bd-pcm-f32", "PCM 32-bit float", Audio(encoder="pcm_f32le"),
+         "standard", "32-bit float PCM. Also BitDepth 32 -- Jellyfin has no "
+         "field that says float, only the codec name does."),
+        ("bd-flac-16", "FLAC 16-bit", Audio(encoder="flac", sample_fmt="s16"),
+         "minimal", "FLAC at CD depth. Asked for explicitly: left alone, "
+         "ffmpeg writes 24-bit FLAC from a float source, which is what "
+         "FLAC 2.0 in Audio Codecs is."),
+        ("bd-alac-16", "ALAC 16-bit", Audio(encoder="alac", sample_fmt="s16p"),
+         "standard", "ALAC at CD depth; ALAC 2.0 in Audio Codecs is 24-bit."),
+    ]
+    out = []
+    for key, title, audio, tier, notes in specs:
+        container = "mp4" if audio.encoder == "alac" else "mkv"
         out.append(Recipe(key=key, title=title, notes=notes, tier=tier,
                           container=container, audios=(audio,), **common))
     return out
@@ -1362,6 +1717,9 @@ def all_recipes() -> list[Recipe]:
     out: list[Recipe] = []
     out += _video_codecs()
     out += _audio_codecs()
+    out += _channel_layouts()
+    out += _sample_rates()
+    out += _bit_depths()
     out += _containers()
     out += _subtitles()
     out += _color_and_motion()

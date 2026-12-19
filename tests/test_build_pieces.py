@@ -540,10 +540,10 @@ class TestMultiVersionNaming(unittest.TestCase):
         for name, table in self._tables().items():
             for _tag, _ext, _video, audios in table:
                 for audio in audios:
-                    cap = generate.MAX_CHANNELS.get(audio.encoder)
-                    if cap is not None:
-                        self.assertLessEqual(audio.channels, cap,
-                                             f"{name}: {audio.encoder}")
+                    allowed = generate.ENCODER_LAYOUTS.get(audio.encoder)
+                    if allowed is not None:
+                        self.assertIn(audio.layout, allowed,
+                                      f"{name}: {audio.encoder}")
 
     def test_both_movie_version_spellings_are_built(self):
         from stdjflib import libraries

@@ -22,24 +22,29 @@ import shutil
 import tempfile
 
 from . import ff, pgs, subs, vobsub
-from .recipes import Recipe, Sub
+from .recipes import (ENCODER_LAYOUTS, ENCODER_RATES, ENCODER_SAMPLE_FMTS,
+                      LAYOUTS, Recipe, Sub)
 
-# Distinct pitch per channel, in the order ffmpeg lays each layout out.
-# A major scale, so a missing channel is audible as a gap rather than a
-# subtly different chord.
-CHANNEL_TONES = {
-    1: [440],
-    2: [440, 554],
-    6: [440, 554, 659, 110, 784, 880],       # FL FR FC LFE BL BR
-    8: [440, 554, 659, 110, 784, 880, 988, 1047],
-}
-CHANNEL_LAYOUTS = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}
-CHANNEL_NAMES = {
-    1: ["C"],
-    2: ["L", "R"],
-    6: ["FL", "FR", "FC", "LFE", "BL", "BR"],
-    8: ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"],
-}
+# Distinct pitch per channel. Walking the layout in ffmpeg's channel order,
+# every full-range channel takes the next note of a major scale and the LFE
+# takes a low A, because anything high on it is filtered out by every sink.
+# A missing channel is audible as a gap rather than as a subtly different
+# chord. Stereo is 440/554 and 5.1 is FL FR FC LFE BL BR = 440 554 659 110
+# 784 880, which is what this table said back when it was keyed by count.
+SCALE = [440, 554, 659, 784, 880, 988, 1047, 1175, 1319, 1480]
+LFE_TONE = 110
+
+
+def channel_tones(layout: str) -> list[int]:
+    out, notes = [], iter(SCALE)
+    for name in LAYOUTS[layout]:
+        out.append(LFE_TONE if name.startswith("LFE") else next(notes))
+    return out
+
+
+# How the label names the channels. Mono and stereo keep the short spelling
+# every file in the library already burns in; everything else is ffmpeg's.
+DISPLAY_NAMES = {"mono": ("C",), "stereo": ("L", "R")}
 
 # Containers whose ffmpeg muxer name differs from the extension we want on disk.
 # `.mkv` is the one that bites: the muxer is `matroska`, and `-f mkv` fails with
@@ -64,34 +69,30 @@ MUXERS = {
 # Codecs that ffmpeg refuses without an explicit opt-in.
 EXPERIMENTAL = {"dca", "truehd", "opus"}
 
-# Highest channel count each encoder will actually accept. ffmpeg reports the
-# refusal as "Specified channel layout '7.1' is not supported", then fails the
-# whole conversion with a generic -22 several lines later — so without this
-# table an over-wide recipe looks like a build bug rather than a codec limit.
-MAX_CHANNELS = {
-    "ac3": 6,
-    "eac3": 6,
-    "truehd": 6,
-    "dca": 6,
-    "mp2": 2,
-    "libmp3lame": 2,
-    "wmav2": 2,
-    "libvorbis": 8,
-    "libopus": 8,
-    "aac": 8,
-    "libfdk_aac": 8,
-    "flac": 8,
-    "alac": 8,
-}
+# Which layouts, sample rates and sample formats each encoder takes is in
+# `recipes.py` (`ENCODER_LAYOUTS` and friends), because a recipe needs them to
+# resolve a bare channel count. They are checked here, before ffmpeg runs:
+# ffmpeg reports an over-wide layout as "Specified channel layout '7.1' is not
+# supported" and then fails the conversion with a generic -22 several lines
+# later, and a layout the bitstream cannot express it does not report at all
+# -- it writes the nearest one and exits 0.
 
 
 def channel_limit(recipe) -> str | None:
-    """Why this recipe cannot be built, if an audio track is too wide."""
+    """Why this recipe cannot be built as declared, if an audio track asks
+    its encoder for a layout, sample rate or sample format it cannot give."""
     for a in recipe.audios:
-        cap = MAX_CHANNELS.get(a.encoder)
-        if cap is not None and a.channels > cap:
-            return (f"{a.encoder} accepts at most {cap} channels, "
-                    f"recipe asks for {a.channels}")
+        allowed = ENCODER_LAYOUTS.get(a.encoder)
+        if allowed is not None and a.layout not in allowed:
+            return (f"{a.encoder} cannot carry a {a.layout} layout "
+                    f"({a.channels} channels); it takes {', '.join(allowed)}")
+        rates = ENCODER_RATES.get(a.encoder)
+        if rates is not None and a.rate not in rates:
+            return (f"{a.encoder} cannot be read back at {a.rate} Hz; "
+                    f"it takes {', '.join(map(str, sorted(rates)))}")
+        if a.sample_fmt is not None and a.sample_fmt not in \
+                ENCODER_SAMPLE_FMTS.get(a.encoder, ()):
+            return f"{a.encoder} has no {a.sample_fmt} sample format"
     return None
 
 
@@ -172,15 +173,18 @@ def _video_filters(rec: Recipe, label_file: str | None,
 
 
 def _audio_source(a, duration: int) -> tuple[str, str]:
-    """An `aevalsrc` giving each channel its own pitch. Returns (spec, layout)."""
-    layout = CHANNEL_LAYOUTS.get(a.channels, "stereo")
-    tones = CHANNEL_TONES.get(a.channels, CHANNEL_TONES[2])
+    """An `aevalsrc` giving each channel its own pitch. Returns (spec, layout).
+
+    The source is generated in the track's own layout, so the encoder is
+    handed exactly that layout and nothing is remixed on the way.
+    """
     # Offset every track's pitches so two tracks are never the same note.
     shift = a.tone / 440.0
     exprs = "|".join(
-        f"0.25*sin(2*PI*{int(t * shift)}*t)" for t in tones[: a.channels]
+        f"0.25*sin(2*PI*{int(t * shift)}*t)" for t in channel_tones(a.layout)
     )
-    return (f"aevalsrc=exprs={exprs}:c={layout}:s={a.rate}:d={duration}", layout)
+    return (f"aevalsrc=exprs={exprs}:c={a.layout}:s={a.rate}:d={duration}",
+            a.layout)
 
 
 # --------------------------------------------------------------------------
@@ -207,9 +211,12 @@ def describe(rec: Recipe) -> str:
         lines.append("no video stream")
 
     for i, a in enumerate(rec.audios):
-        names = CHANNEL_NAMES.get(a.channels, [])
-        chans = CHANNEL_LAYOUTS.get(a.channels, f"{a.channels}ch")
-        tag = f"A{i}: {a.encoder} {chans} {a.lang}"
+        names = DISPLAY_NAMES.get(a.layout, a.channel_names)
+        tag = f"A{i}: {a.encoder} {a.layout} {a.lang}"
+        if a.rate != 48000:
+            tag += f" {a.rate / 1000:g}kHz"
+        if a.bit_depth:
+            tag += f" {a.bit_depth}-bit"
         if a.title:
             tag += f" ({a.title})"
         if a.external:
@@ -462,7 +469,7 @@ def audio_sidecar_command(rec: Recipe, a, out_path: str) -> list[str]:
     """ffmpeg arguments for one external audio track, as a lone `.mka`."""
     spec, _layout = _audio_source(a, rec.duration)
     argv = ["-hide_banner", "-nostdin", "-y", "-f", "lavfi", "-i", spec,
-            "-c:a", a.encoder, "-ac", str(a.channels), "-ar", str(a.rate)]
+            "-c:a", a.encoder] + _audio_shape_args(a, "a:0")
     if a.bitrate:
         argv += ["-b:a", a.bitrate]
     elif a.encoder in ("aac", "ac3", "eac3", "libopus", "libvorbis",
@@ -601,8 +608,7 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
 
     # --- audio codecs ---
     for n, a in enumerate(embedded_audios(rec)):
-        codec_args += [f"-c:a:{n}", a.encoder, f"-ac:a:{n}", str(a.channels),
-                       f"-ar:a:{n}", str(a.rate)]
+        codec_args += [f"-c:a:{n}", a.encoder] + _audio_shape_args(a, f"a:{n}")
         if a.bitrate:
             codec_args += [f"-b:a:{n}", a.bitrate]
         elif a.encoder in ("aac", "ac3", "eac3", "libopus", "libvorbis",
@@ -633,6 +639,19 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
 
     argv += [out_path]
     return argv
+
+
+def _audio_shape_args(a, spec: str) -> list[str]:
+    """Layout, rate and sample format for one output audio stream.
+
+    `-ch_layout`, never `-ac`: `-ac 6` means ffmpeg's default six-channel
+    layout, so 5.1(side), 6.0 and hexagonal would all be quietly remixed
+    into 5.1 on the way to the encoder.
+    """
+    args = [f"-ch_layout:{spec}", a.layout, f"-ar:{spec}", str(a.rate)]
+    if a.sample_fmt:
+        args += [f"-sample_fmt:{spec}", a.sample_fmt]
+    return args
 
 
 def _default_audio_bitrate(a) -> str:

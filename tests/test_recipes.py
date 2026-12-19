@@ -79,13 +79,20 @@ class TestMatrix(unittest.TestCase):
                          # transcode for.
                          "s-pgs", "s-pgs-external", "s-mks-text", "s-mks-pgs",
                          "s-mks-vobsub", "s-mks-multi", "x-external-audio",
-                         "x-external-audio-default"):
+                         "x-external-audio-default",
+                         # Layouts a channel count cannot name, and the
+                         # rates and depths a device profile rejects.
+                         "ch-flac-51-back", "ch-flac-51-side",
+                         "ch-flac-hexagonal", "ch-flac-61-back",
+                         "ch-flac-71-wide", "sr-aac-8k", "sr-flac-192k",
+                         "bd-pcm-u8", "bd-pcm-f32", "bd-flac-16"):
             self.assertIn(required, keys)
 
         groups = {r.group for r in recipes.all_recipes()}
         for required in ("Video Codecs", "Audio Codecs", "Containers",
                          "Subtitles", "HDR and Colour", "Frame Rates",
-                         "Scan Types", "Aspect Ratios", "Structure"):
+                         "Scan Types", "Aspect Ratios", "Structure",
+                         "Channel Layouts", "Sample Rates", "Bit Depths"):
             self.assertIn(required, groups)
 
     def test_bitmap_subtitle_cases_exist(self):

@@ -4,7 +4,8 @@ This is the part that makes the library trustworthy rather than merely present.
 ffmpeg exits 0 on a surprising number of partial failures, so "the build
 succeeded" is not evidence that a file has the streams its recipe describes.
 Every generated file is probed and compared against its recipe: codec,
-resolution, pixel format, channel counts, track counts and chapter counts.
+resolution, pixel format, channel counts and layouts, sample rates, bit
+depths, track counts and chapter counts.
 
 A mismatch here means the library is lying about itself, which is worse than a
 missing file — a client tested against it would be tested against the wrong
@@ -38,6 +39,61 @@ CODEC_OF = {
 
 def codec_of(encoder: str) -> str:
     return CODEC_OF.get(encoder, encoder)
+
+
+def layout_recorded(encoder: str, container: str) -> bool:
+    """Whether a probe of this codec in this container can name its layout.
+
+    Restated from measurement rather than from `recipes.ENCODER_LAYOUTS`:
+    Matroska stores a channel count and nothing else, so for PCM -- which
+    has no layout of its own in the bitstream -- ffprobe reports none, and
+    WMA v2 carries none in any container. Every other codec here writes its
+    layout into the stream and ffprobe reads it back from there.
+    """
+    if encoder == "wmav2":
+        return False
+    if encoder.startswith("pcm_") and container in ("mkv", "mka", "webm"):
+        return False
+    return True
+
+
+def probed_bit_depth(stream: dict) -> int | None:
+    """The BitDepth Jellyfin derives from an ffprobe stream.
+
+    `ProbeResultNormalizer`: `bits_per_sample` when positive, else
+    `bits_per_raw_sample` when positive, else nothing. ffprobe prints the
+    raw one as a string, and omits it when unknown.
+    """
+    for field in ("bits_per_sample", "bits_per_raw_sample"):
+        try:
+            value = int(stream.get(field) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            return value
+    return None
+
+
+def audio_shape_issues(want, got: dict, container: str) -> list[str]:
+    """Layout, sample rate and bit depth of one probed audio stream against
+    the track that asked for it. Channel count and codec are checked by the
+    caller."""
+    issues = []
+    layout = got.get("channel_layout")
+    if layout == "unknown":
+        layout = None
+    expected = want.layout if layout_recorded(want.encoder, container) else None
+    if layout != expected:
+        issues.append(f"has layout {layout or 'none'}, "
+                      f"expected {expected or 'none'}")
+    rate = got.get("sample_rate")
+    if str(rate) != str(want.rate):
+        issues.append(f"is {rate} Hz, expected {want.rate}")
+    depth = probed_bit_depth(got)
+    if depth != want.bit_depth:
+        issues.append(f"is {depth or 'no'}-bit, expected "
+                      f"{want.bit_depth or 'no bit depth'}")
+    return issues
 
 
 def _check_recipe(rec, path: str, cfg) -> list[str]:
@@ -104,6 +160,8 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
         if got.get("channels") != want.channels:
             issues.append(f"{rec.key}: audio {i} has {got.get('channels')} "
                           f"channels, expected {want.channels}")
+        issues += [f"{rec.key}: audio {i} {problem}"
+                   for problem in audio_shape_issues(want, got, rec.container)]
 
     embedded = [s for s in rec.subs if not s.external]
     if len(subs) != len(embedded):

@@ -113,7 +113,12 @@ licence filter, and adding them is a list entry each.
 VP9 · MPEG-2 · MPEG-4 ASP · Theora · WMV8 · Sorenson Spark · FFV1 · ProRes
 
 **Audio** AAC 2.0/5.1/7.1 · AC-3 · E-AC-3 · DTS · TrueHD · FLAC 2.0/5.1/7.1 ·
-Opus 2.0/5.1 · Vorbis · MP3 · MP2 · ALAC · PCM 16/24-bit · mono
+Opus 2.0/5.1 · Vorbis · MP3 · MP2 · ALAC · PCM 16/24-bit · mono · **channel
+layouts a count cannot name**: 2.1, 3.0, quad against 4.0, 5.0 against
+5.0(side), a FLAC 5.1 / 5.1(side) pair that Jellyfin stores as the same
+string, hexagonal and 6.0, 6.1 against 6.1(back), 7.1(wide) · sample rates
+from 8 to 192 kHz, including the 32 kHz broadcast rate · bit depths 8, 16, 24
+and 32, integer and float, and 16- against 24-bit FLAC and ALAC
 
 **Containers** MKV · MP4 · MOV · TS · M2TS · WebM · AVI · FLV · Ogg · ASF · 3GP
 
