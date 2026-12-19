@@ -209,6 +209,49 @@ class TestSidecars(unittest.TestCase):
         self.assertEqual([os.path.basename(p) for p, _k, _c in mka],
                          ["b.spa.default.mka"])
 
+    def test_text_sidecars_are_probed_under_their_own_codec(self):
+        """An .ssa probes as ass: ffmpeg has one demuxer for both."""
+        got = [(os.path.basename(p), c) for p, _k, c in
+               generate.sidecar_expectations(self._rec("s-text-formats"),
+                                             "/x/t.mkv")]
+        self.assertEqual(got, [("t.eng.ssa", ("ass",)),
+                               ("t.fra.smi", ("sami",)),
+                               ("t.deu.sub", ("microdvd",))])
+
+    def test_a_vobsub_pair_probes_the_idx_and_only_needs_the_sub(self):
+        got = [(os.path.basename(p), c) for p, _k, c in
+               generate.sidecar_expectations(self._rec("s-vobsub-external"),
+                                             "/x/v.mkv")]
+        self.assertEqual(got, [("v.eng.idx", ("dvd_subtitle",)),
+                               ("v.eng.sub", None)])
+
+    def test_every_flag_sidecar_is_expected(self):
+        rec = self._rec("s-flags")
+        got = generate.sidecar_expectations(rec, "/x/f.mkv")
+        self.assertEqual(len(got), len(recipes.SUBTITLE_FLAG_CASES))
+        self.assertTrue(all(c == ("subrip",) for _p, _k, c in got))
+
+    def test_a_stray_subtitle_beside_the_video_is_reported(self):
+        from stdjflib import verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video = os.path.join(tmp, "Film (2020).mkv")
+            keep = os.path.join(tmp, "Film (2020).eng.srt")
+            for name in ("Film (2020).mkv", "Film (2020).eng.srt",
+                         "Film (2020).eng.sdh.srt", "Film (2020).nfo",
+                         "Film (2020)-poster.jpg", "Film (2020) Two.eng.srt"):
+                open(os.path.join(tmp, name), "w").close()
+            issues = verify._stray_sidecars(self._rec("s-srt-external"),
+                                            video, {keep})
+        self.assertEqual(len(issues), 1)
+        self.assertIn("Film (2020).eng.sdh.srt", issues[0])
+
+    def test_hearing_impaired_reaches_the_disposition(self):
+        s = recipes.Sub(lang="eng", hearing_impaired=True, default=True)
+        argv = generate.mks_command([(s, "/w/s.srt")], "/x/o.mks")
+        self.assertEqual(argv[argv.index("-disposition:s:0") + 1],
+                         "default+hearing_impaired")
+
     def test_mks_copies_bitmaps_and_encodes_text(self):
         """PGS has no encoder at all, so anything but copy fails the build."""
         rec = self._rec("s-mks-multi")

@@ -120,8 +120,11 @@ Opus 2.0/5.1 · Vorbis · MP3 · MP2 · ALAC · PCM 16/24-bit · mono
 **Subtitles** SRT, ASS and WebVTT embedded and as sidecars · ASS with styling,
 positioning, karaoke and an attached font · MP4 timed text · **PGS, VobSub
 and DVB bitmap subtitles**, PGS and VobSub also as sidecars · `.mks` subtitle
-sidecars, one holding three streams · external `.mka` audio tracks, one flagged
-default · forced and default flags · nine scripts including two
+sidecars, one holding three streams · SSA v4, SAMI and MicroDVD sidecars ·
+external `.mka` audio tracks, one flagged default · forced, default and
+hearing-impaired flags, embedded and in thirteen sidecar filenames that spell
+them every way the server reads them, including the ones it misreads (`.hi.`
+alone is Hindi) · nine scripts including two
 right-to-left · and, from Tears of Steel, twenty-four real community
 translations including Hebrew, Persian, Japanese and Greek — **four of which
 are malformed upstream** and are kept deliberately, because a sidecar the
@@ -1122,6 +1125,35 @@ same happens with a real Blu-ray track extracted to `.sup`. The same cues
 embedded in MKV or wrapped in `.mks` are drawn. Seek to before a cue, or play
 through, when checking a `.sup` by eye.
 
+## Subtitle filename flags
+
+Jellyfin reads a sidecar's language and flags out of its name, between the
+video's stem and the extension: `Film (2020).eng.sdh.forced.srt`.
+`Test Media/Subtitles/Subtitle Flags (2020).mkv` has thirteen sidecars that
+each spell that differently, and every cue on screen shows its own filename
+tokens, so the subtitle menu can be read against the picture.
+
+Most of them are there because the parser is less obvious than the flag list.
+It reads the tokens right to left; `default`, `forced` and `foreign` are
+matched with *contains*, so `.eng.Enforced Silence.srt` is a forced track
+whose title is gone; a token is tried as a language before it is tried as a
+hearing-impaired flag, so `.hi.srt` is **Hindi**; and a special case turns
+Hindi into the flag when another language follows it, which is why
+`.eng.hi.srt` works — and why `.eng.hin.srt` comes out as English SDH too.
+`docs/COVERAGE_GAPS.md` §12 has the full table, read from the server's source
+and confirmed row by row against a running one. Where this library writes the
+flag on its own account it spells it `sdh`, the one spelling no language can
+claim.
+
+`Text Sidecar Formats (2020).mkv` carries the three text formats the server
+lists and nothing else wrote: SubStation Alpha v4 (`.ssa`, with a cue whose
+alignment is top centre in SSA and middle right if misread as ASS), SAMI
+(`.smi`) and MicroDVD (a text `.sub`, timed in frames, with no `.idx` beside
+it — VobSub's extension, and not VobSub). Two of them fail on the server, on
+purpose: the MicroDVD track is fetched as a DVD subtitle and answers 400 in
+every text format, so it can only be burned in. The SAMI track serves fine as
+text and is the one that cannot be burned in. §13 has the measurements.
+
 ## Reproducibility
 
 Same tier, same ffmpeg build, same output. Concretely:
@@ -1131,8 +1163,9 @@ Same tier, same ffmpeg build, same output. Concretely:
   process, so it differs between runs of the same program.
 - NFO field values are derived from each item's stable key by SHA-256.
 - `verify` re-probes every generated file and compares codec, resolution, pixel
-  format, channel counts, track counts and chapter counts against the recipe
-  that asked for them. ffmpeg exits 0 on a surprising number of partial
+  format, channel counts, track counts, chapter counts and subtitle flags
+  against the recipe that asked for them, re-probes every sidecar, and
+  reports any subtitle file beside a video that the recipe does not name. ffmpeg exits 0 on a surprising number of partial
   failures, so a successful build is not evidence that a file is correct.
 
 `--hwaccel nvenc` uses the GPU for the large files. It is much faster and the

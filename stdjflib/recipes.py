@@ -65,6 +65,14 @@ class Sub:
     mks: bool = False
     forced: bool = False
     default: bool = False
+    # Embedded: the `hearing_impaired` disposition. External: an `sdh` token
+    # in the sidecar name -- the one hearing-impaired spelling that cannot be
+    # mistaken for a language (`hi` is Hindi; see `SUBTITLE_FLAG_CASES`).
+    hearing_impaired: bool = False
+    # External only: spell the tokens between the stem and the extension
+    # exactly, instead of deriving them from lang and the flags. For fixtures
+    # whose subject *is* the spelling, so it must not be normalised away.
+    tokens: tuple[str, ...] = ()
     script: str = "latin"           # which sample text to use
 
 
@@ -364,6 +372,58 @@ def _containers() -> list[Recipe]:
 # Subtitles
 # --------------------------------------------------------------------------
 
+# Sidecar filename flags, one row per sidecar of `s-flags`. Columns: the
+# tokens between the stem and the extension, then what
+# `Emby.Naming/ExternalFiles/ExternalPathParser.cs` makes of them -- language,
+# forced, default, hearing impaired, title -- then why the row is here.
+#
+# The expectations were read from source (`4ed6ac128a`) and every row was then
+# measured against a source build of that commit, `COVERAGE_GAPS.md` §12. Three
+# rules produce every surprise in the table, and `tests/test_subs.py` restates
+# the parser to hold each row to them:
+#
+# * tokens are read right to left, and `default` and `forced`/`foreign` are
+#   matched with **Contains**, before anything else is tried -- so any word
+#   with those letters in it is a flag, and is gone from the title;
+# * the hearing-impaired spellings `cc`, `hi`, `sdh` are matched with
+#   **Equals**, and only *after* a token has failed to be a language;
+# * `hi` is Hindi's two-letter code, so it is a language first. A later
+#   language arriving while the language is already Hindi turns the earlier
+#   Hindi into the hearing-impaired flag -- keyed on the *language*, not on
+#   the token being `hi`, so `hin` spelled out is converted the same way.
+SUBTITLE_FLAG_CASES: tuple[tuple[tuple[str, ...], str, bool, bool, bool,
+                                 str | None, str], ...] = (
+    (("eng", "sdh"), "eng", False, False, True, None,
+     "sdh: Equals-matched, and not a language code anywhere"),
+    (("eng", "cc"), "eng", False, False, True, None,
+     "cc: the same, second spelling"),
+    (("eng", "hi"), "eng", False, False, True, None,
+     "hi is read first, as Hindi; eng then turns that Hindi into the flag"),
+    (("hi", "eng"), "eng", False, False, True, None,
+     "eng is read first, so hi fails as a language and reaches the flags"),
+    (("hi",), "hin", False, False, False, None,
+     "the collision: alone, hi is Hindi and nothing else"),
+    (("hin", "hi"), "hin", False, False, True, None,
+     "hi becomes Hindi, then hin arrives and the special case fires"),
+    (("eng", "hin"), "eng", False, False, True, None,
+     "the special case keys on Hindi, not on hi: a Hindi track tagged eng "
+     "after it is read as an English SDH track"),
+    (("hin", "eng"), "eng", False, False, False, "hin",
+     "the other order: a second language is no flag, so it is the title"),
+    (("eng", "foreign"), "eng", True, False, False, None,
+     "foreign: the forced synonym"),
+    (("forced", "eng"), "eng", True, False, False, None,
+     "a flag before the language"),
+    (("eng", "Commentary"), "eng", False, False, False, "Commentary",
+     "neither language nor flag, so it is the title"),
+    (("eng", "Enforced Silence"), "eng", True, False, False, None,
+     "the Contains trap: the title has 'forced' in it, so it is a flag "
+     "and the title is lost"),
+    (("eng", "sdh", "forced", "default"), "eng", True, True, True, None,
+     "all three flags on one track"),
+)
+
+
 def _subtitles() -> list[Recipe]:
     common = dict(group="Subtitles", duration=30,
                   video=Video(width=1280, height=720, bitrate="1200k"))
@@ -473,6 +533,42 @@ def _subtitles() -> list[Recipe]:
                     forced=True),
             ),
             tier="standard", **common,
+        ),
+        Recipe(
+            key="s-flags", title="Subtitle Flags",
+            notes="Thirteen SubRip sidecars whose filenames spell language, "
+                  "forced, default and hearing impaired every way the server "
+                  "reads them, including the ones it reads wrongly: .hi. alone "
+                  "is Hindi, a title containing 'forced' is a forced flag, and "
+                  "a Hindi track followed by eng becomes English SDH. Each cue "
+                  "shows its own filename tokens. One embedded track carries "
+                  "the hearing-impaired disposition instead.",
+            subs=(Sub(codec="subrip", lang="eng", title="English SDH (embedded)",
+                      hearing_impaired=True),) + tuple(
+                Sub(codec="subrip", lang=lang, title=".".join(tokens),
+                    external=True, tokens=tokens)
+                for tokens, lang, *_rest in SUBTITLE_FLAG_CASES
+            ),
+            **common,
+        ),
+        Recipe(
+            key="s-text-formats", title="Text Sidecar Formats",
+            notes="The three text sidecar formats left: SubStation Alpha v4 "
+                  "(.ssa, whose alignment numbers mean something different "
+                  "from ASS's -- one cue belongs at the top centre), SAMI "
+                  "(.smi) and MicroDVD (.sub, timed in frames, and sharing its "
+                  "extension with VobSub -- there is no .idx beside it). "
+                  "The MicroDVD track is read as a DVD subtitle when "
+                  "fetched and fails in every text format, so it can only "
+                  "be burned in. The SAMI track serves as text and fails "
+                  "when burned in.",
+            subs=(
+                Sub(codec="ssa", lang="eng", title="SSA", external=True),
+                Sub(codec="sami", lang="fra", title="SAMI", external=True),
+                Sub(codec="microdvd", lang="deu", title="MicroDVD",
+                    external=True),
+            ),
+            **common,
         ),
         # PGS. Written by `pgs.py`, since ffmpeg can mux it but not encode it.
         Recipe(

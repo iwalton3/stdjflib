@@ -226,10 +226,14 @@ def describe(rec: Recipe) -> str:
         tag = f"S{i}: {s.codec} {s.lang}"
         if s.external:
             tag += " (external)"
+        if s.tokens:
+            tag += "  ." + ".".join(s.tokens) + "."
         if s.forced:
             tag += " [forced]"
         if s.default:
             tag += " [default]"
+        if s.hearing_impaired:
+            tag += " [hearing impaired]"
         lines.append(tag)
 
     lines.append(f"container: {rec.container}   key: {rec.key}")
@@ -277,11 +281,22 @@ def _chapter_metadata(rec: Recipe) -> str:
 def sidecar_name(base: str, s: Sub, ext: str) -> str:
     """Jellyfin reads language and flags out of the sidecar filename.
 
-    `Movie.eng.forced.srt` — the tokens between the stem and the extension are
-    the language and any of default/forced/sdh/cc. Getting this shape right is
-    the whole point of the external-subtitle cases.
+    `Movie.eng.sdh.forced.srt` — the tokens between the stem and the
+    extension are the language and any of sdh/forced/default. Getting this
+    shape right is the whole point of the external-subtitle cases.
+
+    Hearing impaired is always written `sdh`. `hi` is Hindi's language code
+    and `ExternalPathParser` tries a language before a flag, so `hi` comes
+    out as the flag only through a special case that needs a recognised
+    language beside it; `sdh` is no language and needs nothing. A recipe
+    that wants another spelling — `s-flags` wants all of them — names its
+    `tokens` outright.
     """
+    if s.tokens:
+        return ".".join((base,) + s.tokens) + "." + ext
     parts = [base, s.lang]
+    if s.hearing_impaired:
+        parts.append("sdh")
     if s.forced:
         parts.append("forced")
     if s.default:
@@ -292,8 +307,21 @@ def sidecar_name(base: str, s: Sub, ext: str) -> str:
 BITMAP_SUBS = {"dvdsub", "dvbsub", "xsub", "pgssub"}
 
 #: Recipe codec -> the codec_name ffprobe reports, for the sidecars `verify`
-#: re-probes.
-PROBED_SUB_CODEC = {"pgssub": "hdmv_pgs_subtitle", "dvdsub": "dvd_subtitle"}
+#: re-probes. An `.ssa` probes as `ass`: ffmpeg reads SubStation Alpha v4
+#: through its ASS demuxer and reports one codec for both.
+PROBED_SUB_CODEC = {"pgssub": "hdmv_pgs_subtitle", "dvdsub": "dvd_subtitle",
+                    "ssa": "ass"}
+
+#: Formats that only exist here as sidecars: ffmpeg has no encoder for SAMI
+#: or MicroDVD, and SSA in Matroska is stored as ASS anyway.
+SIDECAR_ONLY_SUBS = {"ssa", "sami", "microdvd"}
+
+#: Every extension `NamingOptions.SubtitleFileExtensions` lists, plus `.idx`,
+#: which `ExternalPathParser` accepts on its own. `verify` treats a file with
+#: one of these beside a recipe's video, and not named by the recipe, as a
+#: stray -- it would be read as one more stream.
+SUBTITLE_EXTENSIONS = (".ass", ".idx", ".mks", ".sami", ".smi", ".srt",
+                       ".ssa", ".sub", ".sup", ".vtt")
 
 
 def embedded_audios(rec: Recipe) -> tuple:
@@ -322,19 +350,34 @@ def audio_sidecar_name(base: str, a) -> str:
 
 
 def sidecar_expectations(rec: Recipe, out_path: str
-                         ) -> list[tuple[str, str, tuple[str, ...]]]:
-    """``(path, codec_type, codec names in order)`` for each sidecar `verify`
-    re-probes: the .sup, .mks and .mka ones. The older text and .idx/.sub
-    sidecars are not in this list and are not re-probed."""
+                         ) -> list[tuple[str, str, tuple[str, ...] | None]]:
+    """``(path, codec_type, codec names in order)`` for every sidecar the
+    recipe writes, which `verify` re-probes.
+
+    A VobSub pair is two entries: the `.idx` is probed (it is what ffprobe and
+    Jellyfin both open) and the `.sub` payload is listed with codecs ``None``,
+    meaning it only has to exist.
+    """
     from .verify import codec_of
 
     outdir = os.path.dirname(out_path)
     base = os.path.splitext(os.path.basename(out_path))[0]
     out = []
     for s in rec.subs:
-        if s.external and not s.mks and s.codec == "pgssub":
+        if not s.external or s.mks:
+            continue
+        if s.codec == "pgssub":
             out.append((os.path.join(outdir, sidecar_name(base, s, "sup")),
                         "subtitle", (PROBED_SUB_CODEC["pgssub"],)))
+        elif s.codec == "dvdsub":
+            stem = os.path.join(outdir, f"{base}.{s.lang}")
+            out.append((stem + ".idx", "subtitle",
+                        (PROBED_SUB_CODEC["dvdsub"],)))
+            out.append((stem + ".sub", "subtitle", None))
+        elif s.codec not in BITMAP_SUBS:
+            ext = subs.extension(s.codec)
+            out.append((os.path.join(outdir, sidecar_name(base, s, ext)),
+                        "subtitle", (PROBED_SUB_CODEC.get(s.codec, s.codec),)))
     mks = [s for s in rec.subs if s.external and s.mks]
     if mks:
         out.append((os.path.join(outdir, _mks_name(base, mks)), "subtitle",
@@ -401,7 +444,8 @@ def _write_subs(rec: Recipe, workdir: str, base: str, outdir: str, cfg
             continue
 
         text, ext = subs.render(s.codec, rec.duration, s.script, s.lang, label,
-                                forced=s.forced)
+                                forced=s.forced,
+                                fps=rec.video.fps if rec.video else "24")
         if s.mks:
             path = os.path.join(workdir, f"sub{i}.{ext}")
             with open(path, "w", encoding="utf-8") as fh:
@@ -439,6 +483,8 @@ def _sub_codec_args(n: int, s: Sub) -> list[str]:
         flags.append("default")
     if s.forced:
         flags.append("forced")
+    if s.hearing_impaired:
+        flags.append("hearing_impaired")
     args += [f"-disposition:s:{n}", "+".join(flags) if flags else "0"]
     return args
 
