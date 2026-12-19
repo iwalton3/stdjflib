@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (545 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
