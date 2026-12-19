@@ -618,6 +618,9 @@ so testing one says nothing about the other. Both are verified working.
 
 **`--tuner-count N`** caps the simulated tuners, so tuning more channels than
 that returns `503` — the same answer a real tuner out of capacity gives.
+**`--orphan-hold SECONDS`** makes a tuner free late: a channel still holds it
+that long after its last viewer leaves, like a stream the server has not
+released yet.
 
 Two things are handled that otherwise fail quietly:
 

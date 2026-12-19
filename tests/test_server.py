@@ -479,6 +479,11 @@ class TestLiveTv(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--tuner-count") + 1],
                                  str(count))
 
+    def test_orphan_hold_is_passed_through_only_when_given(self):
+        self.assertNotIn("--orphan-hold", self._fake().argv())
+        argv = self._fake(orphan_hold=20.0).argv()
+        self.assertEqual(argv[argv.index("--orphan-hold") + 1], "20.0")
+
     def test_seed_is_passed_so_the_guide_is_stable(self):
         self.assertIn("--seed", self._fake().argv())
 

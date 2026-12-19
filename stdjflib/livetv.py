@@ -76,6 +76,7 @@ class FakeTv:
 
     def __init__(self, source: str, state: str, *, port: int = DEFAULT_PORT,
                  seed: str = DEFAULT_SEED, tuner_count: int = 0,
+                 orphan_hold: float | None = None,
                  public_host: str | None = None, bind: str | None = None,
                  verbose: bool = False):
         self.source = source
@@ -83,6 +84,7 @@ class FakeTv:
         self.port = port
         self.seed = seed
         self.tuner_count = tuner_count
+        self.orphan_hold = orphan_hold
         self.public_host = public_host
         self.bind = bind
         self.verbose = verbose
@@ -108,6 +110,8 @@ class FakeTv:
         argv = [sys.executable, os.path.join(self.source, "faketv.py"),
                 "--port", str(self.port), "--seed", self.seed,
                 "--tuner-count", str(self.tuner_count)]
+        if self.orphan_hold is not None:
+            argv += ["--orphan-hold", str(self.orphan_hold)]
         if self.bind:
             argv += ["--host", self.bind]       # its own default is 0.0.0.0
         if self.public_host:

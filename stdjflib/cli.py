@@ -169,6 +169,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="simulated tuner limit; tune more channels than "
                              "this and the source answers 503, like a real "
                              "tuner out of capacity (0 = unlimited)")
+        sp.add_argument("--orphan-hold", type=float, default=None,
+                        metavar="SECONDS",
+                        help="a tuner freed late: a channel still holds its "
+                             "tuner this long after its last viewer leaves")
         sp.add_argument("--faketv-source", default=None,
                         help="path to a faketvsource checkout")
         sp.add_argument("--faketv-port", type=int, default=livetv.DEFAULT_PORT)
@@ -579,6 +583,7 @@ def _start_faketv(args, state: str, public_host: str | None,
 
     fake = livetv.FakeTv(source, state, port=args.faketv_port,
                          tuner_count=args.tuner_count,
+                         orphan_hold=getattr(args, "orphan_hold", None),
                          public_host=public_host, bind=bind,
                          verbose=args.verbose)
     print(f"Starting faketvsource from {source}", flush=True)
