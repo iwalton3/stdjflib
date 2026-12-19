@@ -30,6 +30,14 @@ class Video:
     telecine: bool = False
     hdr: str | None = None          # "hdr10" | "hlg"
     bitrate: str = "1500k"
+    # Frame-packed stereoscopic 3D: "hsbs" | "fsbs" | "htab" | "ftab", the
+    # four layouts `Format3DRules` names. `width`/`height` are the *packed*
+    # frame's, so a full side-by-side is twice an eye's width and a half one
+    # is the eye squeezed into the ordinary frame. Both eyes are the same
+    # picture: zero disparity is still honest 3D, and nothing here is about
+    # depth — Jellyfin decides the format from the filename, and the frame is
+    # there so a player that unpacks it has the right shape to unpack.
+    stereo: str | None = None
 
     @property
     def label(self) -> str:

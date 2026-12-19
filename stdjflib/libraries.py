@@ -16,6 +16,7 @@ from __future__ import annotations
 import concurrent.futures as futures
 import dataclasses
 import os
+import xml.etree.ElementTree as ET
 
 from . import (artwork, boxsets, catalog, config, ff, generate, nfo, origin,
                recipes, strm, subs)
@@ -687,7 +688,295 @@ def build_movies(root: str, cfg) -> list[dict]:
                                       kinds=artwork.SETS["everything"])
             made.append({"library": "Movies", "key": rec.key, "path": folder})
 
+    made += _release_names(root, cfg)
+    made += _stereo_movies(root, cfg)
+    made += _disc_stubs(root, cfg)
     made += _legacy_box_set(root, cfg)
+    return made
+
+
+# --------------------------------------------------------------------------
+# Names the filename decides
+# --------------------------------------------------------------------------
+#
+# Every fixture above names its file `Title (Year)` and then writes the same
+# title and year into the NFO, so the NFO is what a client sees and the
+# filename parse is never tested at all. These are the opposite: the NFO keeps
+# `lockdata` and drops every field the parse produces
+# (`nfo.PATH_NAMED_MOVIE_FIELDS`), so the name and year on screen are
+# `VideoResolver`'s and nothing else's.
+#
+# `name` and `year` are what the server should report, worked out from
+# `NamingOptions.CleanDateTimes` and `CleanStrings` by hand. They are restated
+# as regexes in `tests/test_naming.py`, which holds each row to them — a row
+# that stopped parsing the way it says is a fixture testing something else.
+#
+# Two things worth knowing before adding a row, both read from source:
+#
+# * `CleanDateTimes` runs first and keeps only what is *before* the year, so
+#   every junk token after a year is gone before `CleanStrings` sees the name.
+#   `CleanStrings` only matters for a name with no year in it, or for a junk
+#   token *in the title itself* — which it truncates at, silently.
+# * Nothing turns dots into spaces. A scene-style name comes back dotted.
+#
+# And one rule that is not the parser's: a movie in **its own folder** is
+# named after the folder, verbatim. `MovieResolver.FindMovie` sets
+# `movie.Name = Path.GetFileName(movie.ContainingFolderPath)` once it has
+# found the single video, with no cleaning at all; the year still comes from
+# the file. So the folder row's expected name is the folder's whole name.
+RELEASE_NAMES = [
+    {"key": "release-loose",
+     "file": "The.Release.Group.Movie.2020.1080p.BluRay.x264-GRP.mkv",
+     "folder": None,
+     "name": "The.Release.Group.Movie", "year": 2020,
+     "plot": "A scene release name, loose in the library: dots for spaces, "
+             "then year, resolution, source, codec and a release group. The "
+             "year is found and everything after it is thrown away, so the "
+             "name should be the four words before it — still dotted, because "
+             "nothing in the server turns dots back into spaces. The NFO "
+             "deliberately carries no title and no year."},
+    {"key": "release-folder",
+     "file": "The.Release.Group.Folder.2020.1080p.BluRay.x264-GRP.mkv",
+     "folder": "The.Release.Group.Folder.2020.1080p.BluRay.x264-GRP",
+     "name": "The.Release.Group.Folder.2020.1080p.BluRay.x264-GRP",
+     "year": 2020,
+     "plot": "The same scene name, this time as a folder holding one file of "
+             "the same name. Read from the server's source rather than "
+             "measured: a movie alone in its folder is named after the "
+             "folder, verbatim and uncleaned, so the whole release name — "
+             "resolution, codec, group and all — should be the title, while "
+             "the year still comes from parsing the file. The NFO carries no "
+             "title and no year."},
+    {"key": "release-bracketed",
+     "file": "Bracketed Release Movie (2021) [1080p] [x265].mkv",
+     "folder": None,
+     "name": "Bracketed Release Movie", "year": 2021,
+     "plot": "A year in parentheses followed by bracketed tags, the shape "
+             "most library managers write. The year is taken and the tags go "
+             "with everything else after it. The NFO carries no title and no "
+             "year."},
+    {"key": "release-no-year",
+     "file": "No.Year.Release.PROPER.REPACK.1080p.WEB-DL.mkv",
+     "folder": None,
+     "name": "No.Year.Release", "year": None,
+     "plot": "A release name with no year in it, which is the only shape "
+             "where the junk-token list does the work: with no year to cut "
+             "at, the name is cut at the first token on that list — here "
+             "PROPER — and everything after it goes. There is no year to "
+             "report, and the NFO does not supply one."},
+    {"key": "release-junk-in-title",
+     "file": "The DVD Club (2018).mkv",
+     "folder": None,
+     "name": "The", "year": 2018,
+     "plot": "A trap, and named for what it does. 'dvd' is on the server's "
+             "junk-token list, and the list is applied to the title as well "
+             "as to what follows it — so a film whose title contains DVD as "
+             "a word is cut off there, and this one should come back called "
+             "'The'. That is the server's behaviour, not a mistake in this "
+             "library; the NFO carries no title precisely so it is visible."},
+]
+
+
+def _release_names(root: str, cfg) -> list[dict]:
+    made = []
+    for row in RELEASE_NAMES:
+        key = f"movie-{row['key']}"
+        stem = os.path.splitext(row["file"])[0]
+        rec = _short(stem, key, notes=row["plot"])
+        if row["folder"]:
+            folder = os.path.join(root, row["folder"])
+            media = os.path.join(folder, row["file"])
+            meta = os.path.join(folder, "movie.nfo")
+        else:
+            folder = None
+            media = os.path.join(root, row["file"])
+            meta = os.path.join(root, stem + ".nfo")
+        if _emit(rec, media, cfg) and not cfg.dry_run:
+            nfo.movie(meta, key=key, title=row["name"], plot=row["plot"],
+                      year=row["year"] or YEAR, runtime_minutes=1,
+                      tags=["stdjflib", "naming", "release-name"],
+                      path_named=True)
+            if folder:
+                artwork.folder_images(folder, key, stem, cfg)
+            else:
+                artwork.sidecar_images(media, key, stem, cfg,
+                                       kinds=artwork.SETS["movie"])
+        made.append({"library": "Movies", "key": key, "path": media,
+                     "expect": {"name": row["name"], "year": row["year"]},
+                     "nfo": meta,
+                     "nfo_omits": list(nfo.PATH_NAMED_MOVIE_FIELDS)})
+    return made
+
+
+# --------------------------------------------------------------------------
+# Stereoscopic 3D, decided by the filename
+# --------------------------------------------------------------------------
+#
+# `Video3DFormat` comes from `Format3DParser`, which splits the *whole path*
+# on `( ) - . _ [ ]` and space and looks for a token from `Format3DRules`:
+# either a bare one (`fsbs`, `ftab`, ...) or the Kodi spelling, `3d` followed
+# later by `hsbs`/`sbs`/`htab`/`tab`. Nothing reads the picture. The frames
+# are packed honestly anyway — `Video.stereo` — so a player that does unpack
+# them gets the shape it was promised.
+#
+# `format3d` is the `Video3DFormat` the server should report, or None.
+#
+# Not here, on purpose:
+#
+# * **`mvc`.** The token is real and maps to `Video3DFormat.MVC`, but MVC is
+#   H.264's multiview extension and nothing in ffmpeg encodes it. A file
+#   *called* mvc that is ordinary H.264 would be a fixture lying about its
+#   own stream, which is worse than no fixture.
+# * **The NFO's `fileinfo/streamdetails/video/format3d`.** `BaseNfoParser`
+#   reads it and it would set the same field; `nfo.py` writes no `fileinfo`
+#   at all, so it cannot mask these.
+STEREO_MOVIES = [
+    {"key": "stereo-hsbs", "file": "Half Side By Side (2020).3d.hsbs.mkv",
+     "layout": "hsbs", "format3d": "HalfSideBySide",
+     "plot": "Half-width side-by-side 3D, tagged the Kodi way: '3d', then "
+             "'hsbs'. Each eye is squeezed to half the frame's width, so a "
+             "player showing it flat draws two thin copies of the picture."},
+    {"key": "stereo-fsbs", "file": "Full Side By Side (2020).fsbs.mkv",
+     "layout": "fsbs", "format3d": "FullSideBySide",
+     "plot": "Full-width side-by-side 3D with the bare 'fsbs' token and no "
+             "'3d' before it. The frame is twice an eye's width — an aspect "
+             "ratio of 32:9 to anything that does not unpack it."},
+    {"key": "stereo-htab", "file": "Half Top And Bottom (2020).3d.htab.mkv",
+     "layout": "htab", "format3d": "HalfTopAndBottom",
+     "plot": "Half-height top-and-bottom 3D, Kodi spelling. Each eye is "
+             "squashed to half the frame's height."},
+    {"key": "stereo-ftab", "file": "Full Top And Bottom (2020).ftab.mkv",
+     "layout": "ftab", "format3d": "FullTopAndBottom",
+     "plot": "Full-height top-and-bottom 3D, bare 'ftab'. The frame is "
+             "twice an eye's height, so it is taller than it is wide."},
+    {"key": "stereo-mk3d", "file": "Matroska Stereo Extension (2020).mk3d",
+     "layout": "hsbs", "format3d": None,
+     "plot": "A real side-by-side 3D file with Matroska's own 3D extension "
+             "and its StereoMode set, and no 3D token in the name. Read from "
+             "source: '.mk3d' is on the server's list of video extensions and "
+             "on nothing else — no Format3DRules token is 'mk3d' and the "
+             "probe does not read StereoMode — so this should resolve as an "
+             "ordinary 2D video. Anything that shows it as 3D got that from "
+             "the file, not from Jellyfin."},
+]
+
+# An eye's size. The packed frame is derived from it per layout.
+STEREO_EYE = (640, 360)
+
+
+def stereo_frame(layout: str) -> tuple[int, int]:
+    w, h = STEREO_EYE
+    return {"hsbs": (w, h), "htab": (w, h),
+            "fsbs": (w * 2, h), "ftab": (w, h * 2)}[layout]
+
+
+def _stereo_movies(root: str, cfg) -> list[dict]:
+    made = []
+    for row in STEREO_MOVIES:
+        key = f"movie-{row['key']}"
+        ext = os.path.splitext(row["file"])[1][1:]
+        width, height = stereo_frame(row["layout"])
+        title = row["file"].split(" (")[0]
+        rec = _short(title, key, notes=row["plot"], duration=10,
+                     container=ext,
+                     video=Video(width=width, height=height, bitrate="600k",
+                                 stereo=row["layout"]))
+        media = os.path.join(root, row["file"])
+        if _emit(rec, media, cfg) and not cfg.dry_run:
+            nfo.movie(os.path.splitext(media)[0] + ".nfo", key=key,
+                      title=title, plot=row["plot"], year=YEAR,
+                      runtime_minutes=1, tags=["stdjflib", "naming", "3d"])
+            artwork.sidecar_images(media, key, title, cfg,
+                                   kinds=artwork.SETS["movie"])
+        made.append({"library": "Movies", "key": key, "path": media,
+                     "expect": {"format3d": row["format3d"]},
+                     "stereo": {"layout": row["layout"], "width": width,
+                                "height": height,
+                                "mode": generate.STEREO_MODES[row["layout"]]}})
+    return made
+
+
+# --------------------------------------------------------------------------
+# Disc stubs
+# --------------------------------------------------------------------------
+#
+# A `.disc` file is a placeholder for media that is not on the server — a
+# disc on a shelf. `StubResolver` takes the extension *before* `.disc` as a
+# token and looks it up in `NamingOptions.StubTypes`; the item resolves with
+# `IsPlaceHolder` true, and `VideoType` Dvd or BluRay where the stub type is
+# one of those two, VideoFile otherwise. A token on no list still makes a
+# stub — `TryResolveFile` returns true either way — just one with no type.
+#
+# The contents are Kodi's `<discstub>`, which Jellyfin never opens: the
+# server needs nothing but the name, and the file says what it is to a human.
+# Titles deliberately contain no `CleanStrings` token, so the name is not the
+# fixture here.
+#
+# (token, title, stub type, VideoType) — one row per `StubTypes` entry, in
+# the server's order, and one with a token it does not know.
+DISC_STUBS = [
+    ("dvd", "Optical Video Disc", "dvd", "Dvd"),
+    ("hddvd", "High Definition Optical", "hddvd", "VideoFile"),
+    ("bluray", "Blue Laser Disc", "bluray", "BluRay"),
+    ("brrip", "Blue Laser Rip", "bluray", "BluRay"),
+    ("bd25", "Single Layer Blue Laser", "bluray", "BluRay"),
+    ("bd50", "Dual Layer Blue Laser", "bluray", "BluRay"),
+    ("vhs", "Video Cassette", "vhs", "VideoFile"),
+    ("HDTV", "Broadcast Recording", "tv", "VideoFile"),
+    ("PDTV", "Digital Broadcast Recording", "tv", "VideoFile"),
+    ("DSR", "Satellite Recording", "tv", "VideoFile"),
+    (None, "Unlabelled Shelf Copy", None, "VideoFile"),
+]
+
+
+def disc_stub_name(token: str | None, title: str) -> str:
+    return f"{title} ({YEAR})" + (f".{token}" if token else "") + ".disc"
+
+
+def disc_stub_xml(title: str, token: str | None) -> bytes:
+    root = ET.Element("discstub")
+    ET.SubElement(root, "title").text = title
+    ET.SubElement(root, "message").text = (
+        f"This film is on a {token} on the shelf, not on the server."
+        if token else "This film is on the shelf, not on the server.")
+    ET.indent(root, space="  ")
+    return (b'<?xml version="1.0" encoding="utf-8"?>\n'
+            + ET.tostring(root, encoding="utf-8") + b"\n")
+
+
+def _disc_stubs(root: str, cfg) -> list[dict]:
+    made = []
+    for token, title, stub_type, video_type in DISC_STUBS:
+        key = f"movie-stub-{(token or 'none').lower()}"
+        path = os.path.join(root, disc_stub_name(token, title))
+        plot = (f"A placeholder for a film that is not on the server: a "
+                f".disc stub whose token is '{token}', which Jellyfin maps to "
+                f"stub type '{stub_type}'. It should be listed, marked as a "
+                f"placeholder, and refuse to play." if token else
+                "A .disc stub with no token at all. It is still a "
+                "placeholder — the resolver accepts any .disc — just one "
+                "with no stub type.")
+        if not cfg.dry_run:
+            payload = disc_stub_xml(title, token)
+            try:
+                with open(path, "rb") as fh:
+                    same = fh.read() == payload
+            except OSError:
+                same = False
+            if not same and not cfg.artwork_only:
+                os.makedirs(root, exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(payload)
+            nfo.movie(os.path.splitext(path)[0] + ".nfo", key=key,
+                      title=title, plot=plot, year=YEAR, runtime_minutes=1,
+                      tags=["stdjflib", "naming", "stub"])
+            # A poster and nothing else. A placeholder has no frames to grab,
+            # so this is the only image it can have.
+            artwork.sidecar_images(path, key, title, cfg, kinds=("poster",))
+        made.append({"library": "Movies", "key": key, "path": path,
+                     "expect": {"placeholder": True, "stub_type": stub_type,
+                                "video_type": video_type},
+                     "stub": {"token": token}})
     return made
 
 
@@ -1088,6 +1377,91 @@ SHOWS = [
         "plot": "SxxExx files sitting directly in the show folder with no "
                 "season directories at all.",
     },
+    {
+        "key": "spellings-show", "title": "Many Spellings Show", "year": 2023,
+        "style": "spellings",
+        "plot": "One season in which every episode's filename is spelled a "
+                "different way, each taken from an expression in the server's "
+                "own naming rules. The NFOs deliberately carry no season or "
+                "episode number, so the numbers shown are the ones parsed "
+                "from the names. If every spelling parses, the season lists "
+                "episodes 1 to 16 with no holes and no duplicates, and two "
+                "files are each a pair of episodes; a spelling that failed "
+                "shows up as a gap or as an unnumbered episode.",
+    },
+    {
+        "key": "season-folders-show", "title": "Folder Spellings Show",
+        "year": 2022, "style": "season-folders",
+        "plot": "Three season folders, each spelled differently — 'S01', "
+                "'Season 2' with no padding, and 'season 3' in lower case. "
+                "The episode filenames carry no season and the season NFOs "
+                "carry no number or name, so the only thing that can number "
+                "these seasons is the folder name.",
+    },
+    {
+        "key": "anime-show", "title": "Bracket Anime Show", "year": 2021,
+        "style": "anime",
+        "plot": "Fansub-style names: a release group in brackets, the show, "
+                "an absolute episode number, and bracketed tags — two "
+                "spellings of it, with and without brackets around the show "
+                "and number. No season folder and no season in any name, and "
+                "the NFOs carry no numbers either. Read from the server's "
+                "source, not yet measured: with nothing anywhere giving a "
+                "season, these episodes should land in a season with no "
+                "number at all, which the server calls Season Unknown.",
+    },
+]
+
+# The "spellings" show: one season folder, one filename spelling per episode.
+# (filename stem, season the *name* carries, first episode, last episode).
+# The season is None where the name carries none and `Season 01/` supplies it
+# — `FillMissingEpisodeNumbersFromPath` falls back to the season folder's
+# number only after the parse leaves `ParentIndexNumber` empty.
+#
+# Each row is restated against `NamingOptions.EpisodeExpressions` in
+# `tests/test_naming.py`, which also records *which* expression answers it.
+# Three of the spellings the plan for this show asked for did not survive
+# being checked there, and the reasons are in `docs/COVERAGE_GAPS.md` §21:
+# `Show pt1` parses as nothing, a Roman-numeral part fails the integer parse
+# it is captured for, and two `part` files in one folder would be stacked
+# into one item by `StackResolver` before any of this runs — which is why
+# exactly one file uses `part` and one uses `pt`.
+EPISODE_SPELLINGS = [
+    ("{show} - S01E01 - Pilot", 1, 1, None),
+    ("{show} 1x02", 1, 2, None),
+    ("{show} S01 E03", 1, 3, None),
+    ("{show} s1 e4", 1, 4, None),
+    ("{show} Season 1 Episode 5", 1, 5, None),
+    ("Episode 6", None, 6, None),
+    ("[Group] {show} - 07 [1080p]", None, 7, None),
+    ("[Group][{show}][08][1080p]", None, 8, None),
+    ("{show} S01E09E10", 1, 9, 10),
+    ("{show} 1x11-1x12", 1, 11, 12),
+    ("{show}.ep13", None, 13, None),
+    ("{show}.E14", None, 14, None),
+    ("{show}.part.15", None, 15, None),
+    ("{show}.pt.16", None, 16, None),
+]
+
+# The "season-folders" show: (folder name, the season it should parse to).
+# Episodes inside are `Episode N`, which carries no season, so the folder is
+# the only source. Restated against `SeasonPathParser` in `test_naming.py`.
+SEASON_FOLDER_SPELLINGS = [
+    ("S01", 1),
+    ("Season 2", 2),
+    ("season 3", 3),
+]
+SEASON_FOLDER_EPISODES = 2
+
+# The "anime" show: (filename stem, absolute episode number). Flat in the
+# series folder, as fansub releases arrive.
+ANIME_EPISODES = [
+    ("[Fansub Group] {show} - 01 [1080p]", 1),
+    ("[Fansub Group] {show} - 02 [1080p]", 2),
+    ("[Fansub Group] {show} - 03 [1080p][ABCD1234]", 3),
+    ("[Fansub Group][{show}][04][1080p][FLAC]", 4),
+    ("[Fansub Group][{show}][05][1080p][FLAC]", 5),
+    ("[Fansub Group] {show} - 06 [720p]", 6),
 ]
 
 # The versions of one episode, and the same two shapes as the movie tables
@@ -1119,7 +1493,7 @@ EPISODE_TITLES = [
 
 
 def _season_nfo(season_folder: str, season_no: int, show_key: str,
-                show_title: str, show: dict) -> None:
+                show_title: str, show: dict, *, numbers: bool = True) -> None:
     """One season's `season.nfo`, wherever the season has a folder.
 
     The same label rule as the artwork beside it -- season 0 is "Specials" --
@@ -1132,9 +1506,12 @@ def _season_nfo(season_folder: str, season_no: int, show_key: str,
     exercise a client that sorts or labels by it.
     """
     label = "Specials" if season_no == 0 else f"Season {season_no}"
+    # `numbers=False` where the folder's *name* is the fixture: no number and
+    # no title, or the NFO answers the question the folder was asked.
     nfo.season(os.path.join(season_folder, "season.nfo"),
-               key=f"{show_key}-s{season_no}", title=label,
-               number=season_no,
+               key=f"{show_key}-s{season_no}",
+               title=label if numbers else None,
+               number=season_no if numbers else None,
                plot=f"{label} of {show_title}.",
                year=show["year"] + max(season_no - 1, 0))
 
@@ -1201,6 +1578,7 @@ def build_shows(root: str, cfg) -> list[dict]:
 
         def episode(season_no, ep_no, path, ep_title, aired, end=None,
                     versions=None, stream=None, streams=(), airs=None,
+                    numbers=True, expect=None, subtitle=None,
                     _rec=rec, _key=key, _show=show):
             """Queue one episode. `_rec`/`_key`/`_show` are bound as defaults
             because they change on every turn of the enclosing loop, and a
@@ -1221,6 +1599,12 @@ def build_shows(root: str, cfg) -> list[dict]:
             `streams` is `(tag, url)` pairs adding stream files *beside*
             whatever else the episode has, which is how one episode ends up
             with a local source and a remote one.
+
+            `numbers=False` is for an episode whose filename is the fixture:
+            its NFO leaves out `nfo.PATH_NUMBERED_EPISODE_FIELDS`, and
+            `expect` — what the server should parse out of the name — goes
+            into the manifest beside it, for `verify` and for anything that
+            compares a server against this library.
             """
             ep_key = f"{_key}-s{season_no}e{ep_no}"
             base = os.path.splitext(path)[0]
@@ -1256,17 +1640,24 @@ def build_shows(root: str, cfg) -> list[dict]:
                                 plot=_show["plot"], season_no=season_no,
                                 episode_no=ep_no, aired=aired,
                                 runtime_minutes=1, end_episode=end,
-                                show_title=_show["title"], **(airs or {}))
+                                show_title=_show["title"], numbers=numbers,
+                                **(airs or {}))
                     # `<episode>-thumb.jpg`, which Jellyfin registers as the
                     # episode's *Primary* — hence 16:9, and hence a row of
                     # episodes laying out landscape rather than as posters.
                     artwork.sidecar_images(
                         target, ep_key, ep_title, cfg, kinds=("thumb",),
-                        subtitle=f"S{season_no:02d}E{ep_no:02d}")
+                        subtitle=subtitle or f"S{season_no:02d}E{ep_no:02d}")
                     entry = {"library": "Shows", "key": file_key,
                              "path": target}
                     if url is not None:
                         entry["stream"] = url
+                    if not numbers:
+                        entry["nfo"] = os.path.splitext(target)[0] + ".nfo"
+                        entry["nfo_omits"] = list(
+                            nfo.PATH_NUMBERED_EPISODE_FIELDS)
+                    if expect is not None:
+                        entry["expect"] = expect
                     out.append(entry)
                 return out
 
@@ -1438,6 +1829,49 @@ def build_shows(root: str, cfg) -> list[dict]:
                         os.path.join(folder, f"{title} - S01E{ep_no:02d} - {et}.mkv"),
                         et, f"{show['year']}-02-{ep_no:02d}")
 
+        elif style == "spellings":
+            sdir = os.path.join(folder, "Season 01")
+            season_art.append((1, sdir, False))
+            for stem, _named_season, first, last in EPISODE_SPELLINGS:
+                episode(1, first,
+                        os.path.join(sdir, stem.format(show=title) + ".mkv"),
+                        EPISODE_TITLES[(first - 1) % len(EPISODE_TITLES)],
+                        f"{show['year']}-07-{first:02d}", end=last,
+                        numbers=False,
+                        expect={"season": 1, "episode": first,
+                                "episode_end": last})
+
+        elif style == "season-folders":
+            for name, season_no in SEASON_FOLDER_SPELLINGS:
+                sdir = os.path.join(folder, name)
+                season_art.append((season_no, sdir, False))
+                for ep_no in range(1, SEASON_FOLDER_EPISODES + 1):
+                    et = EPISODE_TITLES[(ep_no - 1) % len(EPISODE_TITLES)]
+                    episode(season_no, ep_no,
+                            os.path.join(sdir, f"{title} - Episode {ep_no} - {et}.mkv"),
+                            et, f"{show['year'] + season_no - 1}-08-{ep_no:02d}",
+                            numbers=False,
+                            expect={"season": season_no, "episode": ep_no,
+                                    "episode_end": None})
+                made.append({
+                    "library": "Shows", "key": f"{key}-s{season_no}",
+                    "path": sdir, "nfo": os.path.join(sdir, "season.nfo"),
+                    "nfo_omits": list(nfo.PATH_NUMBERED_SEASON_FIELDS),
+                    "expect": {"season": season_no}})
+
+        elif style == "anime":
+            # No `season_art`: there is no season number to name the artwork
+            # after, and a `season01-poster.jpg` would be a claim about a
+            # season these episodes are not in.
+            for stem, ep_no in ANIME_EPISODES:
+                et = EPISODE_TITLES[(ep_no - 1) % len(EPISODE_TITLES)]
+                episode(1, ep_no,
+                        os.path.join(folder, stem.format(show=title) + ".mkv"),
+                        et, f"{show['year']}-10-{ep_no:02d}", numbers=False,
+                        subtitle=f"Episode {ep_no}",
+                        expect={"season": None, "episode": ep_no,
+                                "episode_end": None})
+
         if not cfg.dry_run:
             for season_no, sdir, in_series in season_art:
                 _season_artwork(folder, sdir, season_no, key, title, cfg,
@@ -1454,7 +1888,8 @@ def build_shows(root: str, cfg) -> list[dict]:
                 # absolutely numbered): there is nowhere to put an NFO, and
                 # `provision.apply_season_overviews` is what reaches those.
                 if sdir is not None:
-                    _season_nfo(sdir, season_no, key, title, show)
+                    _season_nfo(sdir, season_no, key, title, show,
+                                numbers=style != "season-folders")
 
         made.append({"library": "Shows", "key": key, "path": folder})
 
