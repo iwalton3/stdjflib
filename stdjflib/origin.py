@@ -63,9 +63,11 @@ CONTENT_TYPES = {
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
     # The images NFOs name. `ProviderManager.SaveImage` takes the response's
-    # Content-Type as the image's MIME type and only falls back to guessing
-    # from the URL when it is empty, so `application/octet-stream` here would
-    # be an image saved under the wrong type rather than a failure.
+    # Content-Type as the image's MIME type, guesses from the URL only when
+    # that is missing or `application/octet-stream`, and refuses anything
+    # else that is not `image/*` — so the type is stated rather than left to
+    # the fallback. Measured: served this way, each one was stored with its
+    # own extension, byte-identical.
     ".jpg": "image/jpeg",
     ".png": "image/png",
 }

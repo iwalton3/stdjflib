@@ -246,12 +246,12 @@ actor's `<thumb>` must be absolute — the parser drops a relative path — so
 these point at the [local origin](#the-local-origin-for-tests-with-no-network)
 under the same `--stream-origin` base URL as the stream files. `NFO Images
 Only` has no artwork files at all; `NFO Versus Sidecar` has an NFO poster and
-a different `poster.jpg`, and the sidecar should win; the Standard Show's cast
+a different `poster.jpg`, and the sidecar wins; the Standard Show's cast
 carry the library's only person images. Two consequences: the origin must be
 running when the server **first** scans them (`serve` starts it), and because
 the NFO sets `lockdata`, an item scanned without it keeps no image until
-`serve --fresh`. All of this was read from the server's source and is not yet
-measured; `docs/COVERAGE_GAPS.md` §14 and §15 say what to measure.
+`serve --fresh`. All of this is measured; `docs/COVERAGE_GAPS.md` §14 and §15
+have the details.
 
 Each image is drawn as the thing it stands for — a poster has a spine, a
 still has sprocket holes, a banner has an art block and a wordmark, disc art

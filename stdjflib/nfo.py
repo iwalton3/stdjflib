@@ -225,8 +225,8 @@ def _common(root: ET.Element, *, key: str, title: str, plot: str, year: int,
             if actor_thumbs and i < len(actor_thumbs):
                 # `GetPersonFromXmlNode` reads it into `PersonInfo.ImageUrl`,
                 # and `LibraryManager.SavePeopleMetadataAsync` stores it on
-                # the Person verbatim — not downloaded at scan time, but on
-                # the first request for that image.
+                # the Person verbatim, and the scan then downloads it
+                # (measured; see docs/COVERAGE_GAPS.md §15).
                 _text(actor, "thumb", actor_thumbs[i])
 
     _images(root, images)
