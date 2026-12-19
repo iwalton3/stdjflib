@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import concurrent.futures as futures
 import dataclasses
+import hashlib
 import json
 import os
+import re
+import xml.etree.ElementTree as ET
 
 from . import artwork, config, ff, origin, recipes, strm
 
@@ -129,19 +132,24 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
     return issues
 
 
-def _artwork_kind(name: str) -> str | None:
+def _artwork_kind(name: str, folder: str = "") -> str | None:
     """Which image type a filename claims to be, or None if it is not artwork.
 
     Names, not folders: the same `poster.jpg` rule has to work for an item in
     its own folder, for `<film>-poster.jpg` beside a loose file and for
-    `season01-poster.jpg` up in the series folder.
+    `season01-poster.jpg` up in the series folder. The one exception is
+    `extrafanart/`, where the folder *is* the spelling and any name will do.
     """
     stem, ext = os.path.splitext(name.lower())
     if ext not in (".jpg", ".png"):
         return None
+    if os.path.basename(folder).lower() == "extrafanart":
+        return "backdrop"
     for kind, spelling in _ARTWORK_STEMS:
         if stem == spelling or stem.endswith("-" + spelling):
             return kind
+    if _NUMBERED_BACKDROP.match(stem):
+        return "backdrop"
     return None
 
 
@@ -162,7 +170,95 @@ _ARTWORK_STEMS = (
     ("thumb", "thumb"),
     ("logo", "logo"),
     ("disc", "disc"),
+    # Bare backdrop spellings beyond `backdrop` and `fanart`. After
+    # `clearart`, which ends in `art` and is ImageType.Art, not a Backdrop.
+    ("backdrop", "background"),
+    ("backdrop", "art"),
 )
+
+# The numbered backdrop spellings, as `LocalImageProvider.PopulateBackdrops`
+# asks for them: a hyphen before the number for three stems, none for
+# `backdrop`. Matched against the whole stem, so `season01-fanart` is not
+# mistaken for one.
+_NUMBERED_BACKDROP = re.compile(
+    r"^(?:backdrop[0-9]+|fanart-[0-9]+|background-[0-9]+|art-[0-9]+)$")
+
+# The image extensions the server considers, in its order of preference
+# (`BaseItem.SupportedImageExtensions`). Restated, for the backdrop scan.
+_SERVER_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".tbn", ".gif",
+                            ".svg")
+
+
+def server_backdrops(names: list[str], extrafanart: list[str],
+                     item_stem: str, *, mixed: bool = False) -> list[str]:
+    """Which backdrops `LocalImageProvider` finds in a folder, in order.
+
+    A restatement of `PopulateBackdrops` and its helpers, written from the
+    server's source and not from `artwork.py` — the point is to check the
+    fixtures against the server's rule, not against themselves:
+
+    - `<item>-fanart`, prefixed and then (own folder only) bare;
+    - `fanart`, `background`, `art`: the bare name, then `-1` .. `-20`;
+    - every file in `extrafanart/`;
+    - `backdrop`, then `backdrop1` .. `backdrop20`, no hyphen.
+
+    Each numbered run is tried with the `<item>-` prefix and then without it,
+    and gives up after three misses **in total** — the counter is never reset
+    on a hit. Matching is on the whole stem, case-insensitively, and the
+    first extension in the server's preference order wins a tie.
+
+    `names` are the filenames in the item's folder; `extrafanart` the ones in
+    its `extrafanart/` directory, in the order to report them (the server
+    takes directory order, which is unspecified, so callers sort).
+    """
+    by_stem: dict[str, str] = {}
+    ranked = sorted(
+        (n for n in names
+         if os.path.splitext(n)[1].lower() in _SERVER_IMAGE_EXTENSIONS),
+        key=lambda n: _SERVER_IMAGE_EXTENSIONS.index(
+            os.path.splitext(n)[1].lower()))
+    for n in ranked:
+        by_stem.setdefault(os.path.splitext(n)[0].lower(), n)
+
+    found: list[str] = []
+    prefix = item_stem + "-"
+
+    def add(stem: str) -> bool:
+        hit = by_stem.get(stem.lower())
+        if hit is None:
+            return False
+        # No de-duplication: the server's list does not have any either.
+        found.append(hit)
+        return True
+
+    def run(first: str, numbered: str) -> None:
+        add(prefix + first)
+        misses = 0
+        for i in range(1, 21):
+            if not add(prefix + numbered + str(i)):
+                misses += 1
+                if misses >= 3:
+                    break
+        if not mixed:
+            add(first)
+            misses = 0
+            for i in range(1, 21):
+                if not add(numbered + str(i)):
+                    misses += 1
+                    if misses >= 3:
+                        break
+
+    if item_stem:
+        add(prefix + item_stem + "-fanart")
+        if not mixed:
+            add(item_stem + "-fanart")
+    run("fanart", "fanart-")
+    run("background", "background-")
+    run("art", "art-")
+    found += [f"extrafanart/{n}" for n in extrafanart
+              if os.path.splitext(n)[1].lower() in _SERVER_IMAGE_EXTENSIONS]
+    run("backdrop", "backdrop")
+    return found
 
 
 def _check_artwork(path: str, kind: str, cfg) -> list[str]:
@@ -200,7 +296,7 @@ def check_artwork(cfg, libraries, report) -> int:
         found = []
         for folder, _dirs, files in os.walk(cfg.path(library)):
             for name in files:
-                kind = _artwork_kind(name)
+                kind = _artwork_kind(name, folder)
                 if kind:
                     found.append((os.path.join(folder, name), kind))
         found.sort()
@@ -233,7 +329,11 @@ def check_streams(root: str, manifest, report) -> int:
     """
     base = manifest.get("stream_origin") or ""
     served = set(origin.Origin(root).files()) if base else set()
-    wanted = set()
+    # The images NFOs name are on the origin too, and `check_nfo_images`
+    # checks them; here they only need to count as named.
+    wanted = {image["file"] for item in manifest.get("items", [])
+              for image in (item.get("nfo_images", [])
+                            + item.get("actor_thumbs", []))}
 
     checked = 0
     rejected = []
@@ -266,7 +366,7 @@ def check_streams(root: str, manifest, report) -> int:
     # on something no fixture can reach, which nothing else would notice.
     for extra in sorted(served - wanted):
         report.notes.append(
-            f"the local origin serves {extra}, which no stream file names")
+            f"the local origin serves {extra}, which nothing names")
     if rejected:
         # These are the fixtures Jellyfin is supposed to refuse. Named rather
         # than passed over, so "the library contains a stream file the server
@@ -275,6 +375,161 @@ def check_streams(root: str, manifest, report) -> int:
         report.notes.append(
             f"{len(rejected)} stream file(s) deliberately name something "
             f"Jellyfin refuses: " + ", ".join(sorted(rejected)))
+    return checked
+
+
+def check_backdrops(manifest, cfg, report) -> int:
+    """Re-list every multiple-backdrop fixture and restate the server's scan.
+
+    The build records, per item, the backdrops the server should return and
+    in what order — written out by hand in `libraries.py`. This lists the
+    folder as it is now, runs `server_backdrops` over it, and compares; then
+    probes each one for its shape, and checks no two are the same picture,
+    because five copies of one image would pass a count and test nothing.
+    """
+    checked = 0
+    for item in manifest.get("items", []):
+        want = item.get("backdrops")
+        if not want:
+            continue
+        checked += 1
+        path = item["path"]
+        if os.path.isdir(path):
+            # A series: the item's path is its folder, and the server's
+            # `FileNameWithoutExtension` of a folder is its name.
+            folder, stem = path, os.path.basename(path)
+        else:
+            folder = os.path.dirname(path)
+            stem = os.path.splitext(os.path.basename(path))[0]
+        try:
+            names = sorted(n for n in os.listdir(folder)
+                           if os.path.isfile(os.path.join(folder, n))
+                           and os.path.getsize(os.path.join(folder, n)) > 0)
+        except OSError:
+            report.problems.append(f"{item['key']}: cannot list {folder}")
+            continue
+        extra_dir = os.path.join(folder, "extrafanart")
+        extra = sorted(os.listdir(extra_dir)) if os.path.isdir(extra_dir) else []
+        got = server_backdrops(names, extra, stem)
+        if got != want:
+            report.problems.append(
+                f"{item['key']}: the server's backdrop scan would find "
+                f"{got}, the fixture says {want}")
+            continue
+        digests = {}
+        for name in got:
+            full = os.path.join(folder, name)
+            report.problems.extend(_check_artwork(full, "backdrop", cfg))
+            with open(full, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            if digest in digests:
+                report.problems.append(
+                    f"{item['key']}: {name} is the same picture as "
+                    f"{digests[digest]} — a rotation of identical images "
+                    f"cannot show its order")
+            digests.setdefault(digest, name)
+    return checked
+
+
+# `BaseNfoParser.GetImageType`, restated: the aspect a `<thumb>` names, and
+# the ImageType it becomes. Anything else — "poster" included — is Primary.
+_NFO_ASPECTS = {
+    "banner": "Banner", "clearlogo": "Logo", "discart": "Disc",
+    "landscape": "Thumb", "clearart": "Art", "fanart": "Backdrop",
+}
+
+
+def nfo_images(nfo_path: str) -> dict[str, str]:
+    """ImageType -> URL, as `BaseNfoParser.FetchThumbNode` would keep them.
+
+    Restated from the server's source: `<thumb>` directly under the root,
+    and the *first* `<thumb>` inside each `<fanart>`; no aspect means
+    "poster", or "fanart" inside `<fanart>`; an aspect containing `.` is
+    skipped; the value must be an absolute URI; the first of each type wins.
+
+    One refinement the server's code implies rather than states: a `file:`
+    URI passes `Uri.TryCreate` and is then handed to `DirectoryService.GetFile`
+    as the *raw string*, which no file is ever called — so it is dropped too.
+    A bare absolute path is kept, though whether it exists from the server's
+    side is not something this end can know.
+    """
+    root = ET.parse(nfo_path).getroot()
+    candidates = []
+    for child in root:
+        if child.tag == "thumb":
+            candidates.append(((child.get("aspect") or "").strip()
+                               or "poster",
+                               (child.text or "").strip()))
+        elif child.tag == "fanart":
+            first = child.find("thumb")
+            if first is not None:
+                candidates.append(((first.get("aspect") or "").strip()
+                                   or "fanart",
+                                   (first.text or "").strip()))
+    kept: dict[str, str] = {}
+    for aspect, url in candidates:
+        if not url or "." in aspect:
+            continue
+        if not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", url) \
+                and not url.startswith("/"):
+            continue
+        if url.lower().startswith("file:"):
+            continue
+        kept.setdefault(_NFO_ASPECTS.get(aspect, "Primary"), url)
+    return kept
+
+
+def check_nfo_images(root: str, manifest, cfg, report) -> int:
+    """Re-read every NFO that names images, and the images it names.
+
+    Three things can go wrong silently, and each is checked: the NFO no
+    longer names what the build recorded (or names it where the parser would
+    drop it), the origin no longer serves the file, and the file is the wrong
+    shape for the image type it will become.
+    """
+    base = manifest.get("stream_origin") or ""
+    served_dir = origin.directory(root)
+    checked = 0
+    for item in manifest.get("items", []):
+        images = item.get("nfo_images", [])
+        thumbs = item.get("actor_thumbs", [])
+        if not images and not thumbs:
+            continue
+        checked += 1
+        try:
+            kept = nfo_images(item["nfo"])
+            people = [(a.findtext("thumb") or "").strip()
+                      for a in ET.parse(item["nfo"]).getroot().iter("actor")]
+        except (OSError, ET.ParseError) as exc:
+            report.problems.append(f"{item['key']}: unreadable NFO ({exc})")
+            continue
+        want = {i["expect"]: i["url"] for i in images if i["expect"]}
+        if kept != want:
+            report.problems.append(
+                f"{item['key']}: the NFO parser would keep {kept}, the "
+                f"fixture says {want}")
+        # The rivals in `NFO Versus Sidecar`. Gone, the fixture is just an
+        # NFO poster, and it would still pass everything above.
+        folder = os.path.dirname(item["path"])
+        for name in item.get("sidecars", []):
+            if not os.path.isfile(os.path.join(folder, name)):
+                report.problems.append(
+                    f"{item['key']}: the competing sidecar {name} is missing")
+        for thumb in thumbs:
+            if thumb["url"] not in people:
+                report.problems.append(
+                    f"{item['key']}: no actor's <thumb> names {thumb['url']}")
+        for image in images + thumbs:
+            if not image["url"].startswith(base + "/"):
+                report.problems.append(
+                    f"{item['key']}: {image['url']} is not on the origin "
+                    f"this library was built for ({base})")
+            full = os.path.join(served_dir, image["file"])
+            if not os.path.isfile(full):
+                report.problems.append(
+                    f"{item['key']}: the origin has no {image['file']}")
+                continue
+            report.problems.extend(_check_artwork(full, image["kind"], cfg))
     return checked
 
 
@@ -475,6 +730,8 @@ class Report:
     files: int = 0
     images: int = 0
     streams: int = 0
+    backdrops: int = 0
+    nfo_images: int = 0
     books: int = 0
     box_sets: int = 0
     problems: list = dataclasses.field(default_factory=list)
@@ -529,6 +786,8 @@ def run(cfg) -> Report:
     report.images = check_artwork(
         cfg, manifest.get("libraries") or cfg.libraries(), report)
     report.streams = check_streams(cfg.root, manifest, report)
+    report.backdrops = check_backdrops(manifest, cfg, report)
+    report.nfo_images = check_nfo_images(cfg.root, manifest, cfg, report)
     report.books = check_books(manifest, report)
     report.box_sets = check_box_sets(manifest, report)
     report.files = checked

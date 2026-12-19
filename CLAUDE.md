@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (558 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -810,6 +810,50 @@ season zero spelled `season-specials-`. All of it is read out of
 spells the mapping out a second time rather than inverting `artwork.py`'s
 tables, because a check that inherits its expectations from the thing it
 checks is not a check. `test_artwork.py` ties the two together.
+
+**A backdrop scan gives up after three misses in total, and `art` is not
+`clearart`.** Read from `LocalImageProvider.PopulateBackdrops` and measured on
+a source build of master `4ed6ac128a` (13.0.0). Each numbered run (`fanart-N`, `background-N`, `art-N`,
+`backdropN` — no hyphen on the last) increments its miss counter and never
+resets it on a hit, so `backdrop1, 3, 5, 7` loses `backdrop7` though no two
+misses are consecutive; `fanart-21` is never read, and `backdrop-1` is not
+read at all. Bare `art.jpg` is a **Backdrop**, `clearart.png` is Art. The order
+`BackdropImageTags` comes back in is the scan order — `fanart`, `background`,
+`art`, `extrafanart/`, `backdrop` — not the alphabet. And `<name>-fanart`
+inside the item's own folder matches twice and registers as **two**
+backdrops on a first scan, measured; nothing here is named that way. `BACKDROP_FIXTURES` writes the expected order out by hand,
+`verify.server_backdrops` restates the scan, `test_backdrops.py` restates it
+again differently; do not collapse any of the three into a call to another.
+`Box`, `BoxRear`, `Menu` and `Screenshot` have no filename anywhere in the
+server (measured: `box.jpg` and friends give no image) and an NFO's
+`aspect="box"` becomes Primary, so no fixture can reach them and none
+pretends to.
+
+**An image named inside an NFO must be absolute, and the URL form is the only
+portable one.** `FetchThumbNode` drops a relative path (so `collection.xml`'s
+trick does not work), skips any `aspect` containing `.`, keeps the first
+image per type, and reads only the first `<thumb>` inside `<fanart>`. A
+`file:///` URI is dropped too — the raw string goes to
+`DirectoryService.GetFile` — so the file form is a bare server-side path,
+which differs between host and container. The fixtures therefore name the
+local origin, under `--stream-origin`. An NFO's `http` image is downloaded by
+`MetadataService.RefreshWithProviders` through `ProviderManager.SaveImage`
+directly, **not** through an image provider, so the empty `ImageFetchers`
+does not gate it; it is skipped — never even requested — for any type the
+item already has from a sidecar, because `ValidateImages` runs first. An
+actor's `<thumb>` is stored on the Person verbatim (first NFO naming that
+person wins) and the scan then downloads it. All measured on 13.0.0;
+`docs/COVERAGE_GAPS.md` §15 has the numbers. And `lockdata` makes the origin
+load-bearing: an item first scanned while the origin was down keeps no NFO
+image through an ordinary rescan *and* a full refresh with replace, until
+`serve --fresh` — measured. A Person scanned then keeps the URL instead, so
+its `PrimaryImageTag` is set and the image answers 500 until the first
+request after the origin is back.
+
+**The origin stays flat.** Its traversal guard is "no `/` in the name", so
+NFO images live beside the clips under `origin.IMAGE_PREFIX` rather than in a
+subdirectory, and are served as `image/jpeg`/`image/png` because
+`SaveImage` takes the MIME type from the response.
 
 **`--use-artwork` is opt-in and does not go through the licence gate.** There
 is nothing for the gate to check — Unsplash's licence is one blanket statement

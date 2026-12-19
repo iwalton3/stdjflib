@@ -458,6 +458,12 @@ def cmd_verify(args) -> int:
     if report.streams:
         print(f"re-read {report.streams} stream files for the URL Jellyfin "
               f"would take from each")
+    if report.backdrops:
+        print(f"re-listed {report.backdrops} multiple-backdrop item(s) and "
+              f"restated the server's backdrop scan over each")
+    if report.nfo_images:
+        print(f"re-read {report.nfo_images} NFO(s) for the images the parser "
+              f"would keep from them, and probed each on the origin")
     if report.box_sets:
         print(f"re-read {report.box_sets} collection(s) and resolved every "
               f"member the way the server resolves a linked child")

@@ -165,7 +165,21 @@ SETS = {
     # exercise all of them.
     "everything": ("poster", "backdrop", "logo", "banner", "thumb", "disc",
                    "art"),
+    # The multiple-backdrop fixtures. No `backdrop` here: their backdrops are
+    # drawn by `backdrop_set` under the spellings each fixture is about, and a
+    # plain `backdrop.jpg` from this set would be one more file in the scan
+    # they are measuring. `art` is in it so `clearart.png` (ImageType.Art)
+    # sits beside `art.jpg` (a Backdrop) and the two can be told apart.
+    "backdrops": ("poster", "logo", "art"),
 }
+
+# How many backdrops an item that has "several" gets. `folder_images` takes a
+# count; this is the one the Standard Show uses.
+SERIES_BACKDROPS = 3
+
+# The highest number `LocalImageProvider.PopulateBackdrops` ever asks for.
+# `backdrop21.jpg` is never looked at, however unbroken the run before it.
+MAX_BACKDROP_NUMBER = 20
 
 LOGO_STYLES = ("solid", "light-on-transparent", "dark-on-transparent",
                "translucent")
@@ -197,6 +211,22 @@ def sidecar_name(stem: str, kind: str) -> str:
         raise ValueError(f"{kind} artwork has no sidecar spelling; it can "
                          f"only go in an item's own folder")
     return f"{stem}-{SIDECAR_STEM[kind]}.{SPECS[kind].ext}"
+
+
+def backdrop_names(count: int) -> list[str]:
+    """`backdrop.jpg`, then `backdrop1.jpg` onwards — the folder spelling.
+
+    No hyphen before the number: `PopulateBackdrops` is called with
+    `"backdrop"` as both the first name and the numbered prefix, unlike
+    `fanart-1`, `background-1` and `art-1`. The bare name counts as one, so
+    `count` five is `backdrop` plus `backdrop1` to `backdrop4`.
+    """
+    if not 1 <= count <= MAX_BACKDROP_NUMBER + 1:
+        raise ValueError(f"{count} backdrops: the server reads at most "
+                         f"{MAX_BACKDROP_NUMBER + 1} under one stem")
+    ext = SPECS["backdrop"].ext
+    return [f"backdrop.{ext}"] + [f"backdrop{i}.{ext}"
+                                  for i in range(1, count)]
 
 
 def season_name(season_no: int, kind: str) -> str:
@@ -430,8 +460,14 @@ def _stamp_position(kind: str, w: int, h: int, tag: int) -> tuple[str, str]:
 def draw(kind: str, key: str, title: str, out_path: str, cfg, *,
          style: str | None = None, subtitle: str = "",
          size: tuple[int, int] | None = None, stamp: bool = True,
-         seq: int | None = None, text: bool = True) -> str | None:
+         seq: int | None = None, text: bool = True,
+         label: str = "") -> str | None:
     """Render one image. Returns the path, or None if it could not be drawn.
+
+    `label` is added to the type stamp, and is drawn even over a photograph,
+    where the stamp otherwise is not. It is for images whose *identity* is
+    the fixture — five backdrops of one film, an NFO poster against a
+    sidecar one — where a client showing the wrong one has to be visible.
 
     `size` overrides the spec's dimensions, which only photos use — a photo
     library wants a spread of shapes, because a client picks its row layout
@@ -535,6 +571,19 @@ def draw(kind: str, key: str, title: str, out_path: str, cfg, *,
             chain.append(_text(None, f"{kind.upper()} {spec.ratio}", font=font,
                                colour="white@0.55" if opaque else ink,
                                size=tag, x=stamp_x, y=stamp_y))
+        if stamp and label:
+            # Its own line, centred near the top and sized to fit the width:
+            # a poster is a third as wide as a backdrop, and a label that runs
+            # off the edge loses exactly the part that tells two images
+            # apart. Drawn over a photograph too — here the identity of the
+            # image is the fixture.
+            size = max(12, min(int(height * 0.060),
+                               int(width * 0.9 / (0.6 * max(1, len(label))))))
+            chain.append(_text(None, label, font=font,
+                               colour="white@0.9" if opaque else ink,
+                               size=size, x="(w-text_w)/2",
+                               y=f"{int(height * 0.12)}",
+                               shadow=max(1, size // 10)))
 
         if kind == "disc":
             # Cut the ring out last, so everything above is clipped by it.
@@ -585,12 +634,46 @@ def draw(kind: str, key: str, title: str, out_path: str, cfg, *,
 def folder_images(folder: str, key: str, title: str, cfg, *,
                   kinds: tuple[str, ...] = SETS["movie"],
                   subtitle: str = "", logo_style: str | None = None,
-                  seq: int | None = None) -> list[str]:
-    """The image set for an item that owns a folder: `poster.jpg` and friends."""
+                  seq: int | None = None, backdrops: int = 1) -> list[str]:
+    """The image set for an item that owns a folder: `poster.jpg` and friends.
+
+    `backdrops` above one draws `backdrop.jpg` plus `backdrop1.jpg` onwards,
+    each stamped with its own name, instead of the single `backdrop.jpg`.
+    """
     written = []
     for kind in kinds:
+        if kind == "backdrop" and backdrops > 1:
+            written += backdrop_set(folder, backdrop_names(backdrops), key,
+                                    title, cfg, subtitle=subtitle, seq=seq)
+            continue
         got = draw(kind, key, title, os.path.join(folder, filename(kind)), cfg,
                    style=logo_style, subtitle=subtitle, seq=seq)
+        if got:
+            written.append(got)
+    return written
+
+
+def backdrop_set(folder: str, names: list[str], key: str, title: str, cfg, *,
+                 subtitle: str = "", seq: int | None = None) -> list[str]:
+    """Several backdrops for one item, under whatever spellings are given.
+
+    `names` are relative to `folder` and may include `extrafanart/<file>`.
+    Each image is stamped with its own name and drawn in its own colour, so
+    the order a client rotates them in, and which ones it never shows, can be
+    read straight off the screen.
+
+    Only the first takes the item's photograph by position; the rest take
+    theirs by key. They are never on screen in one grid together — a client
+    shows one backdrop at a time — so the no-repeats guarantee positions buy
+    is not needed between them, while sharing one photograph between all five
+    would make the rotation invisible.
+    """
+    written = []
+    for i, name in enumerate(names):
+        stem = os.path.splitext(name)[0]
+        got = draw("backdrop", key if i == 0 else f"{key}#{stem}", title,
+                   os.path.join(folder, name), cfg, subtitle=subtitle,
+                   seq=seq if i == 0 else None, label=stem)
         if got:
             written.append(got)
     return written

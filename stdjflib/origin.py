@@ -8,6 +8,12 @@ a second set pointing at this: a couple of generated clips under
 still remote as far as Jellyfin is concerned. An end-to-end playback test can
 use those and touch nothing outside the box.
 
+It also serves the images NFOs name by URL (`<thumb>`, `<fanart>`, an
+actor's `<thumb>`), for the same reason and with the same baked-in base URL:
+`FetchThumbNode` drops a relative path, so a URL is the one spelling that
+does not hard-code where the server mounts the library. See
+`libraries.NFO_IMAGE_FIXTURES`.
+
 It is a file server and nothing else, but two details are not optional:
 
 **Range requests have to work.** `SimpleHTTPRequestHandler` ignores `Range`
@@ -56,7 +62,25 @@ CONTENT_TYPES = {
     ".webm": "video/webm",
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
+    # The images NFOs name. `ProviderManager.SaveImage` takes the response's
+    # Content-Type as the image's MIME type, guesses from the URL only when
+    # that is missing or `application/octet-stream`, and refuses anything
+    # else that is not `image/*` — so the type is stated rather than left to
+    # the fallback. Measured: served this way, each one was stored with its
+    # own extension, byte-identical.
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
 }
+
+# The prefix every NFO-named image on the origin carries. The origin is flat
+# by design (see `_Handler._resolve`), so images share the directory with the
+# stream clips and are told apart by name rather than by a subdirectory.
+IMAGE_PREFIX = "nfo-"
+
+
+def image_name(key: str, role: str, ext: str) -> str:
+    """The flat origin filename for one NFO-named image."""
+    return f"{IMAGE_PREFIX}{key}-{role}.{ext}"
 
 _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 

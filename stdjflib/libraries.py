@@ -687,7 +687,238 @@ def build_movies(root: str, cfg) -> list[dict]:
                                       kinds=artwork.SETS["everything"])
             made.append({"library": "Movies", "key": rec.key, "path": folder})
 
+    made += _backdrop_fixtures(root, cfg)
+    made += _nfo_image_fixtures(root, cfg)
     made += _legacy_box_set(root, cfg)
+    return made
+
+
+# --------------------------------------------------------------------------
+# Several backdrops, and the spellings the server reads them under
+# --------------------------------------------------------------------------
+#
+# `LocalImageProvider.PopulateBackdrops` is the only place a backdrop on disk
+# is found, and it reads more than one. The order it reads in is the order
+# `BackdropImageTags` comes back in — `ItemImageProvider.MergeImages` appends
+# them as found — and it is:
+#
+#   1. `<name>-fanart` (the item's own file name),
+#   2. `fanart`, then `fanart-1` .. `fanart-20`,
+#   3. `background`, then `background-1` .. `background-20`,
+#   4. `art`, then `art-1` .. `art-20`         (`art` is a Backdrop;
+#                                               `clearart` is ImageType.Art),
+#   5. every image inside `extrafanart/`, in directory order,
+#   6. `backdrop`, then `backdrop1` .. `backdrop20` — **no hyphen** here.
+#
+# Each numbered run is tried with the `<name>-` prefix first and then, for an
+# item in its own folder, without it. And each run gives up after **three
+# misses — three in total, not three in a row**: the counter in
+# `PopulateBackdrops` is incremented on a miss and never reset on a hit. So
+# `backdrop1, 3, 5, 7` loses `backdrop7` even though no two numbers in it are
+# ever missing consecutively. `Backdrop Numbering Gap` is that case, chosen
+# because the "consecutive" reading — the one the code looks like at a glance
+# — would find all four.
+#
+# Measured on a source build of master `4ed6ac128a` (reports 13.0.0): all
+# three movies and the Standard Show came back with exactly these backdrops,
+# in this order; docs/COVERAGE_GAPS.md §14 has the measurements.
+#
+# (key, title, the files written, what the server returns in order, plot).
+# The fourth column is written out by hand rather than computed, and
+# `test_artwork.py` restates the scan to check it, as does `verify`.
+BACKDROP_FIXTURES = [
+    ("many-backdrops", "Many Backdrops",
+     ["backdrop.jpg", "backdrop1.jpg", "backdrop2.jpg", "backdrop3.jpg",
+      "backdrop4.jpg"],
+     ["backdrop.jpg", "backdrop1.jpg", "backdrop2.jpg", "backdrop3.jpg",
+      "backdrop4.jpg"],
+     "Five backdrops: backdrop.jpg and backdrop1 to backdrop4, each stamped "
+     "with its own file name and drawn in its own colour, so a client's "
+     "rotation order — and whether it rotates at all — can be read off the "
+     "screen. The server returns all five, in that order."),
+    ("backdrop-spellings", "Backdrop Spellings",
+     ["fanart-1.jpg", "background.jpg", "art.jpg", "extrafanart/extra.jpg",
+      "backdrop1.jpg"],
+     ["fanart-1.jpg", "background.jpg", "art.jpg", "extrafanart/extra.jpg",
+      "backdrop1.jpg"],
+     "One backdrop under each spelling the server reads: fanart-1, "
+     "background, art, a file inside extrafanart/, and backdrop1. All five "
+     "come back, in that order, which is the server's scan order and "
+     "not the alphabet. Note art.jpg: bare 'art' is a Backdrop, while the "
+     "clearart.png beside it is the separate Art image type."),
+    ("backdrop-numbering-gap", "Backdrop Numbering Gap",
+     ["backdrop1.jpg", "backdrop3.jpg", "backdrop5.jpg", "backdrop7.jpg"],
+     ["backdrop1.jpg", "backdrop3.jpg", "backdrop5.jpg"],
+     "Four backdrops numbered 1, 3, 5 and 7. The server gives up on a "
+     "numbered run after three misses in total, not three in a row, so it "
+     "stops at backdrop6 and backdrop7 is never found. Three backdrops, not "
+     "four; a client showing one stamped 'backdrop7' is not reading them "
+     "from this server."),
+]
+
+
+def _backdrop_fixtures(root: str, cfg) -> list[dict]:
+    made = []
+    for key, title, files, expected, plot in BACKDROP_FIXTURES:
+        name = f"{title} ({YEAR})"
+        folder = os.path.join(root, name)
+        media = os.path.join(folder, f"{name}.mkv")
+        rec = _short(title, f"movie-{key}", notes=plot)
+        if _emit(rec, media, cfg) and not cfg.dry_run:
+            nfo.movie(os.path.join(folder, "movie.nfo"), key=rec.key,
+                      title=title, plot=plot, year=YEAR, runtime_minutes=1,
+                      tags=["stdjflib", "artwork"])
+            artwork.folder_images(folder, rec.key, title, cfg,
+                                  kinds=artwork.SETS["backdrops"])
+            artwork.backdrop_set(folder, files, rec.key, title, cfg)
+        # `backdrops` is what the server returns, in order; `verify`
+        # re-lists the folder, restates the scan and compares.
+        made.append({"library": "Movies", "key": rec.key, "path": media,
+                     "backdrops": expected})
+    return made
+
+
+# --------------------------------------------------------------------------
+# Images named inside an NFO
+# --------------------------------------------------------------------------
+#
+# `BaseNfoParser`'s `thumb` and `fanart` cases go through `FetchThumbNode`,
+# which takes an **absolute** URI only — a relative path is logged as an
+# error and dropped. Two spellings survive that, and the server treats them
+# differently:
+#
+# * an `http(s)` URL goes to `MetadataResult.RemoteImages`, which
+#   `MetadataService.RefreshWithProviders` downloads with
+#   `ProviderManager.SaveImage(item, url, ...)` — directly, not through any
+#   image provider, so the empty `ImageFetchers` that keeps TMDB out does not
+#   gate it. It is skipped for any type the item *already* has, and the
+#   local-image scan (`ValidateImages`) runs before it, so a sidecar file of
+#   the same type wins and the URL is never even requested.
+# * a local path goes to `MetadataResult.Images` and through `MergeImages`,
+#   which replaces a sidecar of the same type. It has to be a *bare*
+#   absolute path as the server sees it: the raw string is handed to
+#   `DirectoryService.GetFile`, so a `file:///` URI passes `Uri.TryCreate`
+#   and then fails the existence check.
+#
+# The URLs here are on the local origin, baked in at build time exactly like
+# the `.strm` fixtures' and under the same `--stream-origin` flag, because
+# that is the spelling that does not hard-code where the server mounts the
+# library — the same problem `collection.xml` solves with relative paths,
+# which this parser will not take. The cost is the one every origin fixture
+# has: the origin has to be running when the server first scans the item, and
+# because the NFO sets `lockdata`, an item scanned while it was down keeps no
+# image until `serve --fresh` — not an ordinary rescan, not a full refresh.
+#
+# All of the above measured on a source build of master `4ed6ac128a`
+# (reports 13.0.0); docs/COVERAGE_GAPS.md §15 has the measurements.
+#
+# Each image is (aspect as written, artwork kind, role, label, the ImageType
+# the *parser* gives it, or None if the parser drops it). Order matters: it is
+# the order in the NFO, and the parser keeps the first of each type. Whether
+# a kept image then reaches the item is a second question — a sidecar of the
+# same type beats it, which is `NFO Versus Sidecar`'s whole subject — so
+# `sidecars` names the files beside the item that compete.
+NFO_IMAGE_FIXTURES = [
+    {
+        "key": "nfo-images-only", "title": "NFO Images Only",
+        "plot": "A film with no artwork files beside it at all: every image "
+                "it has is named by URL inside its NFO and served by the "
+                "local origin, which has to be running when the server first "
+                "scans it. A poster, a logo, a landscape, a banner and a "
+                "backdrop arrive. Two more are there to be refused: an "
+                "entry whose aspect is 'season.poster' — the parser skips any "
+                "aspect containing a dot — and a second fanart, because only "
+                "the first image inside <fanart> is ever read. A client "
+                "showing either has found an image this server never kept.",
+        "sidecars": (),
+        "images": [
+            ("season.poster", "poster", "dotted-aspect",
+             "season.poster - never kept", None),
+            ("poster", "poster", "poster", "from the NFO", "Primary"),
+            ("clearlogo", "logo", "logo", "", "Logo"),
+            ("landscape", "thumb", "landscape", "from the NFO", "Thumb"),
+            ("banner", "banner", "banner", "from the NFO", "Banner"),
+            ("fanart", "backdrop", "fanart", "from the NFO", "Backdrop"),
+            ("fanart", "backdrop", "fanart-second",
+             "second fanart - never read", None),
+        ],
+    },
+    {
+        "key": "nfo-versus-sidecar", "title": "NFO Versus Sidecar",
+        "plot": "Two posters for one film: a poster.jpg beside it stamped "
+                "SIDECAR, and a different one named by URL in its NFO, "
+                "stamped NFO. The sidecar wins — the files beside an item "
+                "are registered before the NFO is read, and an NFO image is skipped for any type the "
+                "item already has, so the URL is never even requested. The "
+                "backdrop has no such conflict and comes only from the NFO.",
+        "sidecars": (("poster", "SIDECAR"), ("logo", "")),
+        "images": [
+            ("poster", "poster", "poster", "NFO", "Primary"),
+            ("fanart", "backdrop", "fanart", "from the NFO", "Backdrop"),
+        ],
+    },
+]
+
+# The Standard Show's cast get portraits by URL. `GetPersonFromXmlNode` reads
+# an actor's `<thumb>` into `PersonInfo.ImageUrl`, and
+# `LibraryManager.SavePeopleMetadataAsync` stores it as the Person's Primary
+# image *verbatim*, only if the Person has none yet — people are shared by
+# name across the whole server, so the first NFO to name a face wins. The
+# scan then downloads it (measured: all three requested during the first
+# scan). If that fails the URL stays on the Person, its `PrimaryImageTag` is
+# still set, and the image answers 500 until the first request after the
+# origin is back; docs/COVERAGE_GAPS.md §15.
+ACTOR_THUMB_SHOW = "standard-show"
+ACTOR_THUMB_COUNT = 3
+
+
+def nfo_image_url(cfg, key: str, role: str, kind: str) -> tuple[str, str]:
+    """(origin filename, URL) for one NFO-named image."""
+    name = origin.image_name(key, role, artwork.SPECS[kind].ext)
+    return name, f"{cfg.stream_origin}/{name}"
+
+
+def _origin_image(cfg, key: str, role: str, kind: str, title: str,
+                  label: str) -> dict:
+    """Draw one NFO-named image onto the origin. Returns its manifest record.
+
+    Drawn even under `artwork_only`, like every other image here.
+    """
+    name, url = nfo_image_url(cfg, key, role, kind)
+    if not cfg.dry_run:
+        artwork.draw(kind, f"{key}#{role}", title,
+                     os.path.join(origin.directory(cfg.root), name), cfg,
+                     label=label)
+    return {"file": name, "url": url, "kind": kind}
+
+
+def _nfo_image_fixtures(root: str, cfg) -> list[dict]:
+    made = []
+    for spec in NFO_IMAGE_FIXTURES:
+        title = spec["title"]
+        name = f"{title} ({YEAR})"
+        folder = os.path.join(root, name)
+        media = os.path.join(folder, f"{name}.mkv")
+        rec = _short(title, f"movie-{spec['key']}", notes=spec["plot"])
+        images, written = [], []
+        for aspect, kind, role, label, expect in spec["images"]:
+            record = _origin_image(cfg, rec.key, role, kind, title, label)
+            images.append((aspect, record["url"]))
+            written.append({**record, "aspect": aspect, "expect": expect})
+        if _emit(rec, media, cfg) and not cfg.dry_run:
+            nfo.movie(os.path.join(folder, "movie.nfo"), key=rec.key,
+                      title=title, plot=spec["plot"], year=YEAR,
+                      runtime_minutes=1, tags=["stdjflib", "artwork"],
+                      images=images)
+            for kind, label in spec["sidecars"]:
+                artwork.draw(kind, rec.key, title,
+                             os.path.join(folder, artwork.filename(kind)),
+                             cfg, label=label)
+        made.append({"library": "Movies", "key": rec.key, "path": media,
+                     "nfo": os.path.join(folder, "movie.nfo"),
+                     "nfo_images": written,
+                     "sidecars": [artwork.filename(kind)
+                                  for kind, _label in spec["sidecars"]]})
     return made
 
 
@@ -1175,18 +1406,28 @@ def build_shows(root: str, cfg) -> list[dict]:
         folder = os.path.join(root, f"{title} ({show['year']})")
         key = show["key"]
 
+        # The Standard Show's cast carry portraits named by URL — the only
+        # Person images in the library. See `ACTOR_THUMB_SHOW`.
+        thumbs = ([_origin_image(cfg, key, f"actor-{i}", "poster",
+                                 nfo.person(key, 10 + i), "PERSON")
+                   for i in range(ACTOR_THUMB_COUNT)]
+                  if key == ACTOR_THUMB_SHOW else [])
+        everything = key == "standard-show"
         if not cfg.dry_run:
             nfo.tvshow(os.path.join(folder, "tvshow.nfo"), key=key, title=title,
                        plot=show["plot"], year=show["year"],
                        tags=["stdjflib", "shows"],
-                       display_order=show.get("display_order"))
+                       display_order=show.get("display_order"),
+                       actor_thumbs=[t["url"] for t in thumbs])
             # One show carries every image type Jellyfin has, so a client can
             # be pointed at a single title to exercise all of them; the rest
-            # get the ordinary series set.
+            # get the ordinary series set. It also carries several backdrops,
+            # the series-level case of `BACKDROP_FIXTURES`.
             artwork.folder_images(
                 folder, key, title, cfg,
-                kinds=(artwork.SETS["everything"] if key == "standard-show"
-                       else artwork.SETS["series"]))
+                kinds=(artwork.SETS["everything"] if everything
+                       else artwork.SETS["series"]),
+                backdrops=artwork.SERIES_BACKDROPS if everything else 1)
 
         style = show["style"]
         rec = _short(title, f"{key}-ep", duration=10)
@@ -1456,7 +1697,15 @@ def build_shows(root: str, cfg) -> list[dict]:
                 if sdir is not None:
                     _season_nfo(sdir, season_no, key, title, show)
 
-        made.append({"library": "Shows", "key": key, "path": folder})
+        entry = {"library": "Shows", "key": key, "path": folder}
+        if everything:
+            # Hand-written, like `BACKDROP_FIXTURES`' expectations.
+            entry["backdrops"] = ["backdrop.jpg", "backdrop1.jpg",
+                                  "backdrop2.jpg"]
+        if thumbs:
+            entry["nfo"] = os.path.join(folder, "tvshow.nfo")
+            entry["actor_thumbs"] = thumbs
+        made.append(entry)
 
     # Every episode across every show, in one pool rather than seven. One task
     # is one episode and yields one entry per file, which is more than one
