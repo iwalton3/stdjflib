@@ -767,7 +767,7 @@ Two things in the server make the layout worth having as a fixture rather
 than a curiosity:
 
 * **`ParseChannelLayout` cuts at the first `(`.** `ProbeResultNormalizer`
-  stores `5.1(side)` as `5.1`, `quad(side)` as `quad`, `6.1(back)` as `6.1`
+  stores `5.1(side)` as `5.1`, `5.0(side)` as `5.0`, `6.1(back)` as `6.1`
   and `7.1(wide)` as `7.1`. So the back/side distinction never reaches a
   client, and `MediaStream.DisplayTitle` — which prints the layout,
   first letter upper-cased, or `"<n> ch"` when there is none — shows the
@@ -775,15 +775,13 @@ than a curiosity:
 * **The downmix filters are keyed on that stripped string.**
   `DownMixAlgorithmsHelper.AlgorithmFilterStrings` maps (algorithm, layout)
   to a `pan` filter that addresses channels *by index*. A `6.1(back)` (FL FR
-  FC LFE **BL BR BC**) looks up the `6.1` (FL FR FC LFE **BC SL SR**) filter,
-  so the RFC 7845 stereo downmix would mix the back-left in as the
-  back-centre and the back-centre in as the right surround; a `7.1(wide)`
-  looks up `7.1` and mixes its front-of-centre pair in as the sides. That
-  only happens with a non-default `DownMixStereoAlgorithm` — the default
-  leaves the downmix to ffmpeg, which knows the real layout — and it is a
-  prediction from source, not a measurement. `InferChannelLayout`, the
-  fallback for a stream with no layout, guesses 2.1 / 4.0 / 5.0 / 5.1 / 6.1
-  / 7.1 from the count alone.
+  FC LFE **BL BR BC**) gets the `6.1` (FL FR FC LFE **BC SL SR**) filter and
+  a `7.1(wide)` (… **FLC FRC**) gets the `7.1` (… **SL SR**) one. That only
+  happens with a non-default `DownMixStereoAlgorithm`; the default, `None`,
+  passes `-ac 2` and leaves the downmix to ffmpeg, which knows the real
+  layout. `InferChannelLayout` guesses a layout from the count, but only for
+  a stream with **no** layout — here that is PCM in Matroska, all of it
+  stereo — so no fixture reaches an ambiguous guess.
 
 **And the encoders do not all write what they are given.** Measured by
 encoding each layout with `-ch_layout` and probing the result:
@@ -840,11 +838,63 @@ hexagonal and 6.0, 6.1 against 6.1(back), and 7.1(wide) in FLAC and ALAC.
 Every parenthetical layout has a twin it collides with once stripped;
 `test_audio_streams.py` holds that.
 
-**Measure:** `MediaStreams[].ChannelLayout`, `Channels` and `DisplayTitle`
-for every fixture in the folder; whether the 5.1 pair is indistinguishable
-through the API; and a stereo transcode of `FLAC 6.1(back)` and
-`FLAC 7.1(wide)` with `DownMixStereoAlgorithm` set to `Rfc7845`, listening
-for which tone lands where (each channel has its own pitch).
+**Measured** on a source build of master `4ed6ac128a` (reports 13.0.0),
+with jellyfin-ffmpeg 7.1.1:
+
+| Fixture | `ChannelLayout` | `Channels` | `DisplayTitle` |
+|---|---|---|---|
+| AAC 2.1 · AC-3 2.1 | `2.1` | 3 | `English - AAC - 2.1` · `English - Dolby Digital - 2.1` |
+| AAC 3.0 · AC-3 3.0 · Opus 3.0 | `3.0` | 3 | `… - 3.0` |
+| AAC Quad | `quad` | 4 | `English - AAC - Quad` |
+| AC-3 4.0 · FLAC 4.0 | `4.0` | 4 | `… - 4.0` |
+| AAC 5.0 · Opus 5.0 | `5.0` | 5 | `… - 5.0` |
+| AC-3 5.0(side) · E-AC-3 5.0(side) | **`5.0`** | 5 | `… - 5.0` |
+| FLAC 5.1 (back) · FLAC 5.1 (side) | **`5.1`** both | 6 | `English - FLAC - 5.1` both |
+| FLAC Hexagonal | `hexagonal` | 6 | `English - FLAC - Hexagonal` |
+| FLAC 6.0 | `6.0` | 6 | `English - FLAC - 6.0` |
+| FLAC 6.1 · FLAC 6.1(back) · Opus 6.1 | **`6.1`** all three | 7 | `… - 6.1` |
+| FLAC 7.1(wide) · ALAC 7.1(wide) · Opus 7.1 | **`7.1`** all three | 8 | `… - 7.1` (ALAC adds `- Default`) |
+| `Audio Codecs/` AC-3, E-AC-3, DTS, TrueHD 5.1 (files are 5.1(side)) | `5.1` | 6 | `… - 5.1` |
+
+The FLAC 5.1 pair is **indistinguishable through the API**: every field of
+the two audio `MediaStream`s is identical, `BitRate` included, so only the
+item's name tells them apart.
+
+**The RFC 7845 downmix, measured instead of listened to.** On a throwaway
+server with `DownMixStereoAlgorithm` set to `Rfc7845`, a PlaybackInfo for a
+stereo HLS/AAC profile produced these ffmpeg audio filters (server log):
+
+| Fixture | Filter |
+|---|---|
+| FLAC 6.1(back), FLAC 6.1 | the same `6.1` `pan` filter |
+| FLAC 7.1(wide) | the `7.1` `pan` filter |
+| FLAC 5.1 (side) | the `5.1` one; AC-3 5.0(side) the `5.0` one; AAC Quad `quad`; Opus 3.0 `3.0` |
+| FLAC Hexagonal, FLAC 6.0 | none — `-ac 2`, as with the default algorithm |
+
+The transcoded segments were then decoded and each source channel's own
+tone measured in L and R with a single-bin DFT (gain relative to the
+source; the server also appends `volume=2`):
+
+| 6.1(back) channel | FL | FR | FC | LFE | BL | **BR** | BC |
+|---|---|---|---|---|---|---|---|
+| `Rfc7845` L / R | 0.91 / 0 | 0 / 0.91 | 0.64 / 0.64 | 0.64 / 0.64 | 0.56 / 0.56 | **0.79 / 0.46** | 0.46 / 0.79 |
+| default (`-ac 2`) L / R | 0.69 / 0 | 0 / 0.69 | 0.49 / 0.49 | 0 / 0 | 0.49 / 0 | 0 / 0.49 | 0.34 / 0.34 |
+
+So the 6.1(back) file is mixed as though it were 6.1: the back-left goes
+equally to both sides (as a back-centre), the back-centre leans right (as a
+right surround), and the **back-right lands mostly in the left channel**
+(as a left surround). FLAC 6.1, its correctly-labelled twin, gives the same
+numbers for FL FR FC LFE BC SL SR, which is what the filter was written for.
+
+| 7.1(wide) channel | FL | FR | FC | LFE | BL | BR | FLC | FRC |
+|---|---|---|---|---|---|---|---|---|
+| `Rfc7845` L / R | 0.78 / 0 | 0 / 0.78 | 0.55 / 0.55 | 0.55 / 0.55 | 0.67 / 0.39 | 0.39 / 0.67 | 0.67 / 0.39 | 0.39 / 0.67 |
+| default (`-ac 2`) L / R | 0.59 / 0 | 0 / 0.59 | 0.41 / 0.41 | 0 / 0 | 0.41 / 0 | 0 / 0.41 | 0.59 / 0 | 0 / 0.59 |
+
+For 7.1(wide) nothing lands on the wrong side: FLC/FRC are mixed at the
+side-surround weight, with the 0.39 cross-feed the RFC gives a surround,
+where ffmpeg's own downmix puts them on their own side at full front weight.
+A listening test was not done; these are the levels it would hear.
 
 ## 29. Every file ran at 44.1 or 48 kHz — FIXED
 
@@ -867,10 +917,31 @@ probed `sample_rate`. Twelve fixtures in `Test Media/Sample Rates/`: AAC at
 88.2, 96 and 192, and 24-bit PCM at 96 and 192. 192 kHz is `standard` only;
 `minimal` carries 22.05 and 96.
 
-**Measure:** `MediaStreams[].SampleRate`, and the transcode reasons under a
-device profile capped at 48 kHz (expect `AudioSampleRateNotSupported` on
-88.2, 96 and 192) and one that requires 44.1 or more (expect it on the four
-low AAC rates and MP3 at 22.05).
+**Measured** on a source build of master `4ed6ac128a` (reports 13.0.0).
+`SampleRate` is the file's rate on every fixture: 8000, 11025, 16000,
+22050 (AAC and MP3), 32000 (MP2 and AC-3), 88200, 96000 (FLAC and PCM) and
+192000 (FLAC and PCM).
+
+**A codec-profile audio condition is skipped unless the client names the
+track.** Every track in `Test Media/` is muxed with its `default`
+disposition off, and for a user with `PlayDefaultAudioTrack` on (the
+default) and no audio-language preference, `StreamBuilder` narrows its
+candidate audio streams to the default-flagged ones — finds none — and so
+never applies the `VideoAudio` conditions to the direct-play decision. The failure is logged and lands in the stream's
+`DirectPlayErrors`, and the item still comes back **DirectPlay with no
+reason**. Passing `AudioStreamIndex` with `MediaSourceId` in the PlaybackInfo
+body makes the condition count; the ALAC fixtures, whose `.mp4` track *is*
+flagged default, fail it without either. Under those pinned requests, with a
+`VideoAudio` codec profile on a stereo HLS/AAC client:
+
+| Profile | `AudioSampleRateNotSupported` on |
+|---|---|
+| `AudioSampleRate` ≤ 48000 | FLAC 88.2, 96 and 192 kHz; PCM 96 and 192 kHz — nothing else |
+| `AudioSampleRate` ≥ 44100 | AAC 8, 11.025, 16 and 22.05 kHz; MP3 22.05 kHz; **and MP2 and AC-3 at 32 kHz** |
+
+The 32 kHz pair was missing from the prediction, which is the prediction's
+fault: 32000 is under 44100. (Where the source codec cannot be copied into
+the HLS/AAC output, `AudioCodecNotSupported` comes back alongside it.)
 
 ## 30. Bit depth was 16 or 24, and never what it looked like — FIXED
 
@@ -896,9 +967,24 @@ normaliser's two-field rule and is compared on every track — including
 unsigned, 32-bit integer and 32-bit float PCM, and 16-bit FLAC and ALAC as
 the counterparts of the 24-bit ones already in `Audio Codecs/`.
 
-**Measure:** `MediaStreams[].BitDepth` for each, and the transcode reasons
-under a profile with an `AudioBitDepth` ≤ 24 condition (expect
-`AudioBitDepthNotSupported` on both 32-bit PCMs and nothing else).
+**Measured** on a source build of master `4ed6ac128a` (reports 13.0.0):
+`BitDepth` is 8 for `pcm_u8`, 16 for the 16-bit FLAC and ALAC and
+`pcm_s16le`, 24 for the float-sourced FLAC and ALAC, TrueHD and
+`pcm_s24le`, **32 for both `pcm_s32le` and `pcm_f32le`**, and null on every
+lossy track (AAC, AC-3, E-AC-3, DTS, MP2, MP3, Opus, Vorbis).
+
+Under an `AudioBitDepth` ≤ 24 condition (stream pinned, as in §29) the
+answer depends on `IsRequired`, because a null `BitDepth` fails a required
+condition and passes an optional one:
+
+| `IsRequired` | `AudioBitDepthNotSupported` on |
+|---|---|
+| `false` | PCM 32-bit integer and PCM 32-bit float — nothing else |
+| `true` | those two **and every lossy track in the library** |
+
+So a client that marks its bit-depth limit required transcodes every AAC,
+AC-3, MP3 and Opus file it is handed, which is worth knowing before
+writing one.
 
 ---
 

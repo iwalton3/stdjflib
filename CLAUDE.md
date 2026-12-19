@@ -1082,6 +1082,17 @@ number, so their primary is the resolution or, failing that, the filename
 sort. `libraries.py` carries one fixture per answer, and the tables are
 ordered so that reading them tells you which file wins.
 
+**An audio codec-profile condition is ignored unless the track is default
+or named.** Every `Test Media/` track is muxed with `default` off, and for a
+user with `PlayDefaultAudioTrack` (the default) `StreamBuilder` only checks
+default-flagged audio streams against a `VideoAudio` codec profile — so an
+`AudioSampleRate`, `AudioBitDepth` or `AudioChannels` limit is logged as
+failing and the item still comes back DirectPlay with no reason. Send
+`AudioStreamIndex` *and* `MediaSourceId` in the PlaybackInfo body and the
+condition counts. Measured on master `4ed6ac128a`; `docs/COVERAGE_GAPS.md`
+§29. Also: a *required* `AudioBitDepth` condition fails every lossy track,
+whose `BitDepth` is null (§30).
+
 **There is no `GET /LiveTv/TunerHosts`.** It answers POST and DELETE only,
 and a GET returns 405 with an empty body — which reads as an auth or routing
 problem rather than a wrong verb. What already exists is in
@@ -1186,7 +1197,11 @@ as `pcm_s32le`.
 for PCM in `.mkv`, and none for WMA v2 in any container;
 `verify.layout_recorded` says where to expect one. Jellyfin also cuts every
 layout at its `(` (`ParseChannelLayout`), so 5.1 and 5.1(side) reach a client
-as the same "5.1" — read from source, not yet measured.
+as the same "5.1" — measured on master `4ed6ac128a`, where the two FLAC 5.1
+fixtures' audio streams are identical field for field. The RFC 7845 stereo
+downmix is keyed on that cut string, so a 6.1(back) file is mixed with the
+6.1 matrix and its back-right lands mostly in the *left* channel;
+`docs/COVERAGE_GAPS.md` §28 has the measured levels.
 
 **ffmpeg cannot encode text subtitles into bitmap ones.** This is why
 `vobsub.py` exists. Once a VobSub exists it is a bitmap source, so dvbsub and

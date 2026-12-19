@@ -3,7 +3,8 @@
 Everything here is restated rather than read back out of the module under
 test: which layouts an encoder writes as themselves was measured with ffmpeg
 9.1, and what Jellyfin makes of a probe is read out of
-`ProbeResultNormalizer`. A table that drifted would otherwise pass a test
+`ProbeResultNormalizer` and was measured against master `4ed6ac128a`
+(docs/COVERAGE_GAPS.md §28-§30). A table that drifted would otherwise pass a test
 that inherited it. No ffmpeg needed.
 """
 

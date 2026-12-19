@@ -508,9 +508,9 @@ def _audio_codecs() -> list[Recipe]:
 # Audio streams: channel layouts, sample rates, bit depths
 # --------------------------------------------------------------------------
 #
-# What Jellyfin does with each of these is read from source, not yet measured
-# against a running server -- docs/COVERAGE_GAPS.md §28-§30 list what to
-# measure. Two rules from `ProbeResultNormalizer` shape the notes below:
+# What Jellyfin does with each of these was measured on a source build of
+# master 4ed6ac128a -- docs/COVERAGE_GAPS.md §28-§30 has the numbers. Two
+# rules from `ProbeResultNormalizer` shape the notes below:
 # `ParseChannelLayout` keeps only what comes before a `(`, so 5.1 and
 # 5.1(side) both arrive as "5.1" and 7.1(wide) as "7.1"; and BitDepth is
 # ffprobe's `bits_per_sample`, falling back to `bits_per_raw_sample`.
@@ -526,23 +526,22 @@ def _channel_layouts() -> list[Recipe]:
     specs = [
         # key, title, encoder, layout, tier, notes
         ("ch-aac-21", "AAC 2.1", "aac", "2.1", "minimal",
-         "Three channels with an LFE and no centre. ffmpeg's -- and "
-         "Jellyfin's InferChannelLayout's -- guess for three channels, and "
-         "the one a 'stereo plus sub' soundbar reports."),
+         "Three channels with an LFE and no centre. ffmpeg's default for "
+         "three channels, and the one a 'stereo plus sub' soundbar reports."),
         ("ch-ac3-21", "AC-3 2.1", "ac3", "2.1", "standard",
          "Dolby Digital 2/0 with the LFE flag set."),
         ("ch-aac-30", "AAC 3.0", "aac", "3.0", "standard",
          "Left, right and centre, no LFE. Three channels that are not 2.1, "
-         "which is what InferChannelLayout would have guessed."),
+         "so a client that draws a layout from the count draws it wrong."),
         ("ch-ac3-30", "AC-3 3.0", "ac3", "3.0", "standard",
          "Dolby Digital 3/0."),
         ("ch-opus-30", "Opus 3.0", "libopus", "3.0", "standard",
          "Opus channel mapping family 1, three channels. Jellyfin's RFC 7845 "
-         "downmix has a filter for exactly this layout."),
+         "downmix has a pan filter for 3.0, and uses it on this file."),
         ("ch-aac-quad", "AAC Quad", "aac", "quad", "standard",
          "Four channels as two front and two back -- not 4.0, which is "
-         "three front and one back. Jellyfin's InferChannelLayout guesses "
-         "4.0 for four channels, so this is the case the guess gets wrong."),
+         "three front and one back. Jellyfin reports it as 'quad' and its "
+         "RFC 7845 downmix uses the quad pan filter on it."),
         ("ch-ac3-40", "AC-3 4.0", "ac3", "4.0", "standard",
          "Dolby Digital 3/1: front left, right, centre and one back centre."),
         ("ch-flac-40", "FLAC 4.0", "flac", "4.0", "standard",
@@ -566,16 +565,17 @@ def _channel_layouts() -> list[Recipe]:
         ("ch-flac-hexagonal", "FLAC Hexagonal", "flac", "hexagonal",
          "standard",
          "Six channels that are not 5.1: no LFE, and a back centre. Jellyfin "
-         "has no downmix filter for it, and InferChannelLayout would have "
-         "called six channels 5.1."),
+         "has no RFC 7845 filter for it, so that downmix falls back to "
+         "ffmpeg's own (-ac 2)."),
         ("ch-flac-60", "FLAC 6.0", "flac", "6.0", "standard",
          "Six channels, front centre, back centre and sides, no LFE. ffprobe "
          "reads it back as 6.0; AAC would have turned it into hexagonal."),
         ("ch-flac-61-back", "FLAC 6.1(back)", "flac", "6.1(back)", "standard",
          "Seven channels with back surrounds and a back centre. "
          + _STRIPPED.format(short="6.1", twin="Opus 6.1")
-         + " The 6.1 downmix filter indexes channels in 6.1 order, so a stereo "
-         "downmix of this file mixes its back-left in as the back-centre."),
+         + " With the RFC 7845 downmix it gets the 6.1 filter, which indexes "
+         "channels in 6.1 order: the back-left goes to both sides as a "
+         "back-centre and the back-right lands mostly in the left channel."),
         ("ch-opus-61", "Opus 6.1", "libopus", "6.1", "standard",
          "Opus mapping family 1, seven channels: FL FR FC LFE BC SL SR."),
         ("ch-flac-61", "FLAC 6.1", "flac", "6.1", "standard",
@@ -585,7 +585,8 @@ def _channel_layouts() -> list[Recipe]:
         ("ch-flac-71-wide", "FLAC 7.1(wide)", "flac", "7.1(wide)", "standard",
          "7.1 with front-left-of-centre and front-right-of-centre instead of "
          "sides. " + _STRIPPED.format(short="7.1", twin="AAC 7.1")
-         + " The 7.1 downmix filters read channels 6 and 7 as the sides."),
+         + " With the RFC 7845 downmix it gets the 7.1 filter, which mixes the "
+         "front-of-centre pair in at side-surround weight with cross-feed."),
         ("ch-alac-71-wide", "ALAC 7.1(wide)", "alac", "7.1(wide)", "standard",
          "ALAC's only eight-channel layout is 7.1(wide); it refuses 7.1."),
     ]
@@ -604,7 +605,9 @@ def _sample_rates() -> list[Recipe]:
                   video=Video(width=854, height=480, bitrate="800k"))
     low = ("A rate below what most device profiles list, so a profile with "
            "an AudioSampleRate condition answers AudioSampleRateNotSupported "
-           "for it.")
+           "for it -- once the request names the track (AudioStreamIndex and "
+           "MediaSourceId): it is not flagged default, and Jellyfin checks "
+           "only default tracks otherwise.")
     specs = [
         ("sr-aac-8k", "AAC 8 kHz", Audio(encoder="aac", rate=8000), "standard",
          "Telephone-band AAC. " + low),
@@ -627,7 +630,8 @@ def _sample_rates() -> list[Recipe]:
          "mastered at 44.1."),
         ("sr-flac-96k", "FLAC 96 kHz", Audio(encoder="flac", rate=96000),
          "minimal", "The common high-resolution rate. Past a 48 kHz device "
-         "limit, so it transcodes where the profile caps the rate."),
+         "limit, so it transcodes where the profile caps the rate and the "
+         "request names the track."),
         ("sr-flac-192k", "FLAC 192 kHz", Audio(encoder="flac", rate=192000),
          "standard", "The highest rate anything ships at."),
         ("sr-pcm-96k", "PCM 96 kHz", Audio(encoder="pcm_s24le", rate=96000),
@@ -649,7 +653,8 @@ def _bit_depths() -> list[Recipe]:
          "BitDepth 8."),
         ("bd-pcm-s32", "PCM 32-bit integer", Audio(encoder="pcm_s32le"),
          "standard", "32-bit integer PCM. BitDepth 32, which is past what a "
-         "24-bit device profile allows."),
+         "24-bit device profile allows. Make that condition optional: lossy "
+         "tracks have no BitDepth, and a required one fails them all."),
         ("bd-pcm-f32", "PCM 32-bit float", Audio(encoder="pcm_f32le"),
          "standard", "32-bit float PCM. Also BitDepth 32 -- Jellyfin has no "
          "field that says float, only the codec name does."),
