@@ -79,13 +79,19 @@ class TestMatrix(unittest.TestCase):
                          # transcode for.
                          "s-pgs", "s-pgs-external", "s-mks-text", "s-mks-pgs",
                          "s-mks-vobsub", "s-mks-multi", "x-external-audio",
-                         "x-external-audio-default"):
+                         "x-external-audio-default",
+                         # Video stream properties a decoder can refuse.
+                         "p-h264-444", "p-h264-gray", "p-hevc-422-10",
+                         "o-rot90", "o-mirror", "f-vfr-mp4", "f-vfr-mkv",
+                         "k-no-cues", "k-hevc-closed-gop", "h-untagged",
+                         "h-hdr10-bare", "c-vob", "c-mpg", "dvd-vts01-2"):
             self.assertIn(required, keys)
 
         groups = {r.group for r in recipes.all_recipes()}
         for required in ("Video Codecs", "Audio Codecs", "Containers",
                          "Subtitles", "HDR and Colour", "Frame Rates",
-                         "Scan Types", "Aspect Ratios", "Structure"):
+                         "Scan Types", "Aspect Ratios", "Structure",
+                         "Pixel Formats", "Rotation", "Seeking"):
             self.assertIn(required, groups)
 
     def test_bitmap_subtitle_cases_exist(self):

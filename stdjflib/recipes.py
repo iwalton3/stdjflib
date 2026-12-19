@@ -18,9 +18,43 @@ import dataclasses
 
 
 @dataclasses.dataclass(frozen=True)
+class ColorTags:
+    """The three colour fields a stream carries, spelled as ffprobe reports them.
+
+    `None` means *untagged* — the field is absent from the bitstream and
+    ffprobe says `unknown`. A `Video` whose `color_tags` is itself `None`
+    makes no claim at all and nothing is checked; one holding `UNTAGGED`
+    claims all three are absent, which is a different statement.
+
+    Written with the `setparams` filter, not the `-color_primaries`/
+    `-color_trc`/`-colorspace` output options: from a filtergraph, ffmpeg 9.1
+    honours only `-colorspace` of those three and silently drops the other
+    two, which is how `h-sdr-bt709` shipped tagged with a matrix and nothing
+    else until `verify` started reading the tags back.
+    """
+    primaries: str | None = None
+    transfer: str | None = None
+    matrix: str | None = None
+
+
+UNTAGGED = ColorTags()
+BT709 = ColorTags("bt709", "bt709", "bt709")
+#: BT.601 (NTSC flavour). On an HD frame it is the wrong matrix for the
+#: resolution, which is the point: a client that picks the matrix from the
+#: height instead of the tag renders this with shifted colours.
+BT601 = ColorTags("smpte170m", "smpte170m", "smpte170m")
+BT2020_PQ = ColorTags("bt2020", "smpte2084", "bt2020nc")
+BT2020_HLG = ColorTags("bt2020", "arib-std-b67", "bt2020nc")
+
+#: What each `Video.hdr` value tags the stream with. `hdr10-bare` is PQ with
+#: no mastering-display and no content-light SEI at all.
+HDR_TAGS = {"hdr10": BT2020_PQ, "hdr10-bare": BT2020_PQ, "hlg": BT2020_HLG}
+
+
+@dataclasses.dataclass(frozen=True)
 class Video:
     encoder: str = "libx264"
-    width: int = 1280
+    width: int = 1280               # coded size: what ffprobe reports
     height: int = 720
     fps: str = "24"
     pix_fmt: str = "yuv420p"
@@ -28,12 +62,52 @@ class Video:
     sar: str | None = None          # forced sample aspect ratio, e.g. "16:11"
     interlace: str | None = None    # "tff" | "bff"
     telecine: bool = False
-    hdr: str | None = None          # "hdr10" | "hlg"
+    hdr: str | None = None          # "hdr10" | "hdr10-bare" | "hlg"
     bitrate: str = "1500k"
+    # A display matrix, in ffmpeg's `-display_rotation` sense: degrees
+    # anticlockwise the player must turn the picture. The picture is drawn
+    # pre-rotated the other way, so it is upright only for a player that
+    # honours the matrix and sideways (or upside down) for one that does not.
+    rotation: int = 0
+    hflip: bool = False             # a mirrored display matrix
+    # Variable frame rate: consecutive equal-length segments at these rates,
+    # muxed with their own timestamps. Empty means constant `fps`.
+    vfr: tuple[str, ...] = ()
+    color_range: str | None = None  # "tv" | "pc"; None makes no claim
+    color_tags: ColorTags | None = None
+    gop: int | None = None          # exact keyframe interval, scenecut off
+    open_gop: bool | None = None    # HEVC only; None leaves x265's default (open)
+    cues: bool = True               # Matroska only: False strips the index
+    # What ffprobe reports when it is not what was encoded. Declared rather
+    # than derived because each one is a decoder's opinion, found by probing:
+    # H.264 full range comes back `yuvj420p`, ProRes 4444 decodes to 12 bit,
+    # VP9's alpha lives outside the pixel format entirely.
+    probed_pix_fmt: str | None = None
+    probed_profile: str | None = None
+    # 4:0:0. ffprobe cannot say so — a monochrome H.264 decodes as `yuvj420p`
+    # — so `verify` reads `chroma_format_idc` out of the SPS instead.
+    monochrome: bool = False
 
     @property
     def label(self) -> str:
         return f"{self.width}x{self.height} {self.fps}fps {self.pix_fmt}"
+
+    @property
+    def display_size(self) -> tuple[int, int]:
+        """The size a player shows once the display matrix is applied."""
+        if self.rotation % 180:
+            return self.height, self.width
+        return self.width, self.height
+
+    @property
+    def expected_pix_fmt(self) -> str:
+        return self.probed_pix_fmt or self.pix_fmt
+
+    @property
+    def expected_color(self) -> ColorTags | None:
+        if self.hdr:
+            return HDR_TAGS[self.hdr]
+        return self.color_tags
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,6 +167,9 @@ class Recipe:
     # by key in `all_recipes()`, and a recipe kept out of that list is a file
     # nothing ever checks.
     library: str = "Test Media"
+    # The file must be at least this many bytes, for a fixture whose subject
+    # is its size. 0 makes no claim.
+    min_bytes: int = 0
     # Global container tags, written through the same FFMETADATA file the
     # chapters go in. Only the audiobooks use them, and they are not
     # decoration: `AudioFileProber` reads an audiobook's `album_artist` as its
@@ -342,6 +419,13 @@ def _containers() -> list[Recipe]:
          "WebM. Only VP8/VP9/AV1 plus Vorbis/Opus are legal here."),
         ("3gp", "3GP", "aac", "full",
          "3GPP. Mobile-era container, still turns up in phone camera footage."),
+        ("m4v", "M4V", "aac", "minimal",
+         "Apple's MP4 with the M4V brand. Same bytes as MP4 to a demuxer; a "
+         "different extension to the resolver and to a direct-play container "
+         "list that names mp4 and not m4v."),
+        ("mts", "AVCHD (.mts)", "ac3", "minimal",
+         "A transport stream under the AVCHD camcorder extension. Like .m2ts "
+         "beside it, the bytes are a .ts and only the name differs."),
     ]
     out = []
     for ext, title, aenc, tier, notes in specs:
@@ -357,6 +441,33 @@ def _containers() -> list[Recipe]:
             audios=(Audio(encoder=aenc),),
             **{**common, "video": video},
         ))
+    out += [
+        Recipe(
+            key="c-vob", title="DVD VOB (loose)",
+            notes="MPEG-2 video, AC-3 audio and a VobSub subtitle in an MPEG-2 "
+                  "program stream — the classic loose DVD rip, one .vob with no "
+                  "VIDEO_TS folder around it. A program stream has no "
+                  "duration field and no track languages, so both come from "
+                  "probing or not at all.",
+            container="vob", duration=20,
+            video=Video(encoder="mpeg2video", width=720, height=480,
+                        fps="30000/1001", sar="8:9", bitrate="5000k"),
+            audios=(Audio(encoder="ac3", channels=2),),
+            subs=(Sub(codec="dvdsub", lang="eng", title="English"),),
+            group="Containers",
+        ),
+        Recipe(
+            key="c-mpg", title="MPEG-1 program stream (.mpg)",
+            notes="MPEG-1 video and MPEG-1 Layer II audio in an MPEG-1 "
+                  "system stream, at VCD's 352x240. The oldest codec in the "
+                  "library, and the only MPEG-1 video.",
+            container="mpg", duration=20,
+            video=Video(encoder="mpeg1video", width=352, height=240,
+                        fps="30000/1001", bitrate="1150k"),
+            audios=(Audio(encoder="mp2", rate=44100, bitrate="224k"),),
+            group="Containers",
+        ),
+    ]
     return out
 
 
@@ -555,10 +666,12 @@ def _color_and_motion() -> list[Recipe]:
             key="h-sdr-bt709", title="SDR BT.709", group="HDR and Colour",
             notes="Ordinary SDR with explicit BT.709 tagging — the control for the "
                   "rest of this group.",
+            # Tagged through `color_tags`, not the output options: those left
+            # this file with a matrix and no primaries or transfer, which
+            # nothing noticed until `verify` read the tags back.
             video=Video(encoder="libx265", width=1920, height=1080,
-                        args=("-x265-params", "log-level=error",
-                              "-color_primaries", "bt709", "-color_trc", "bt709",
-                              "-colorspace", "bt709")),
+                        args=("-x265-params", "log-level=error"),
+                        color_tags=BT709),
             **common,
         ),
         Recipe(
@@ -570,6 +683,41 @@ def _color_and_motion() -> list[Recipe]:
             video=Video(encoder="libx265", width=1920, height=1080,
                         pix_fmt="yuv420p10le", hdr="hdr10"),
             tier="standard", **common,
+        ),
+        Recipe(
+            key="h-hdr10-bare", title="HDR10 with no static metadata",
+            group="HDR and Colour",
+            notes="PQ transfer and BT.2020 primaries in the stream header, and "
+                  "neither a mastering-display nor a content-light SEI — the "
+                  "metadata HDR10 is supposed to carry and real encodes often "
+                  "lose. The server calls it HDR10 all the same: VideoRange is "
+                  "read off the transfer and nothing else. A tone mapper that "
+                  "divides by the mastering peak has nothing to divide by.",
+            video=Video(encoder="libx265", width=1920, height=1080,
+                        pix_fmt="yuv420p10le", hdr="hdr10-bare"),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="h-untagged", title="Untagged colour", group="HDR and Colour",
+            notes="No primaries, no transfer and no matrix in the stream: every "
+                  "colour field is absent, so a player has to guess, and the "
+                  "guess is usually made from the frame height. Most of the "
+                  "matrix is untagged by accident (libx264 writes no colour "
+                  "description unless told to); this one says so on purpose "
+                  "and verify holds it to it.",
+            video=Video(color_tags=UNTAGGED),
+            **common,
+        ),
+        Recipe(
+            key="h-bt601-hd", title="BT.601 matrix on 1080p", group="HDR and Colour",
+            notes="A 1920x1080 frame tagged BT.601 (smpte170m) throughout, the "
+                  "SD matrix. The tag is right and the guess a player would "
+                  "make from the height is wrong, so honouring the tag and "
+                  "guessing look different: reds and greens shift visibly "
+                  "between the two.",
+            video=Video(width=1920, height=1080, color_tags=BT601,
+                        bitrate="4000k"),
+            **common,
         ),
         Recipe(
             key="h-hlg", title="HLG (Hybrid Log-Gamma)", group="HDR and Colour",
@@ -698,7 +846,399 @@ def _color_and_motion() -> list[Recipe]:
         )
     ]
 
-    return hdr + rates + scan + aspect + res
+    vfr = [
+        Recipe(
+            key="f-vfr-mp4", title="Variable frame rate (MP4)", group="Frame Rates",
+            notes="Three seven-second segments at 24, 30 and 60 fps in one "
+                  "stream, each frame carrying its own timestamp. In MP4 "
+                  "ffprobe's r_frame_rate and its average (about 37.9) "
+                  "disagree, and the server's ReferenceFrameRate takes the "
+                  "average — a frame rate the file never actually plays at. A "
+                  "player that assumes one rate drifts out of sync with the "
+                  "audio within the first segment change.",
+            container="mp4", duration=21,
+            video=Video(width=1280, height=720, vfr=("24", "30", "60")),
+        ),
+        Recipe(
+            key="f-vfr-mkv", title="Variable frame rate (Matroska)",
+            group="Frame Rates",
+            notes="The same three segments in Matroska, where ffprobe reports "
+                  "r_frame_rate and avg_frame_rate both as 24 — the first "
+                  "segment's rate — so to the server this file looks constant "
+                  "24 fps and two thirds of it is not. The MP4 beside it is the "
+                  "control: same frames, a container that admits it.",
+            container="mkv", duration=21,
+            video=Video(width=1280, height=720, vfr=("24", "30", "60")),
+        ),
+    ]
+
+    sizes = [
+        Recipe(
+            key="z-odd-444", title="1279x719 in 4:4:4", group="Resolutions",
+            notes="An odd width and an odd height, which 4:2:0 cannot "
+                  "represent at all — libx264 refuses the size outright in "
+                  "4:2:0 — so the file is 4:4:4. A transcode to 4:2:0 has to "
+                  "crop or pad by a pixel, and a scaler that assumes even "
+                  "dimensions fails here and nowhere else.",
+            video=Video(width=1279, height=719, pix_fmt="yuv444p",
+                        probed_profile="High 4:4:4 Predictive"),
+            **common,
+        ),
+        Recipe(
+            key="z-1918x1080", title="1918x1080 (not a multiple of 16)",
+            group="Resolutions",
+            notes="Two pixels short of 1080p. Even, so 4:2:0 is fine, but not "
+                  "a multiple of 16 in either direction; hardware decoders "
+                  "that align to macroblocks and forget to crop show a green "
+                  "or garbage edge on the right.",
+            video=Video(width=1918, height=1080, bitrate="4000k"),
+            **common,
+        ),
+    ]
+
+    return hdr + rates + vfr + scan + aspect + res + sizes
+
+
+# --------------------------------------------------------------------------
+# Pixel formats and profiles
+# --------------------------------------------------------------------------
+
+def _pixel_formats() -> list[Recipe]:
+    """One file per chroma layout, bit depth and range a decoder can refuse.
+
+    `probed_profile` is what ffprobe reports and so what the server stores as
+    `Profile` — the only thing a device profile can match on, because there is
+    no `PixelFormat` condition in `ConditionProcessor`. Note how little it
+    distinguishes: libx265 reports all three RExt files as `Rext`.
+    """
+    common = dict(group="Pixel Formats", duration=12)
+    x265 = ("-x265-params", "log-level=error")
+    return [
+        Recipe(
+            key="p-h264-444", title="H.264 High 4:4:4",
+            notes="4:4:4 H.264, High 4:4:4 Predictive profile. Almost no "
+                  "hardware decoder accepts it, and it says h264 on the tin, so "
+                  "a client that matches on codec alone tries to direct-play it "
+                  "and fails. The profile is the only field that can catch it.",
+            video=Video(pix_fmt="yuv444p",
+                        probed_profile="High 4:4:4 Predictive"),
+            **common,
+        ),
+        Recipe(
+            key="p-h264-gray", title="H.264 monochrome (4:0:0)",
+            notes="A greyscale H.264 with no chroma planes at all "
+                  "(chroma_format_idc 0). ffprobe reports it as yuvj420p, "
+                  "full range, High profile — identical, field for field, to "
+                  "the full-range file beside it — so nothing the server "
+                  "stores says it is monochrome. Many hardware decoders cannot "
+                  "decode 4:0:0; this is a fixture whose failure no profile "
+                  "condition can predict.",
+            video=Video(pix_fmt="gray", probed_pix_fmt="yuvj420p",
+                        probed_profile="High", monochrome=True,
+                        color_range="pc"),
+            **common,
+        ),
+        Recipe(
+            key="p-h264-fullrange", title="H.264 full range (0-255)",
+            notes="Full-range luma, flagged as such. A pipeline that ignores "
+                  "the range flag shows this washed out (treating full as "
+                  "limited) or a limited file crushed (the reverse); the "
+                  "levels are converted, not just labelled, so the bars in "
+                  "the test pattern are the tell.",
+            video=Video(color_range="pc", probed_pix_fmt="yuvj420p",
+                        probed_profile="High"),
+            **common,
+        ),
+        Recipe(
+            key="p-hevc-422-10", title="HEVC 4:2:2 10-bit",
+            notes="HEVC RExt, 4:2:2 at 10 bits. ffprobe gives no "
+                  "bits_per_raw_sample for HEVC and the server's fallback "
+                  "table maps only the 4:2:0 and 4:4:4 pixel formats to a bit "
+                  "depth, so this file's BitDepth is null — and an unknown "
+                  "value satisfies a VideoBitDepth condition unless the "
+                  "client marked it required.",
+            video=Video(encoder="libx265", pix_fmt="yuv422p10le", args=x265,
+                        probed_profile="Rext"),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="p-hevc-444-10", title="HEVC 4:4:4 10-bit",
+            notes="HEVC RExt, 4:4:4 at 10 bits. Reported as profile Rext, the "
+                  "same string as the 4:2:2 and 12-bit files.",
+            video=Video(encoder="libx265", pix_fmt="yuv444p10le", args=x265,
+                        probed_profile="Rext"),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="p-hevc-main12", title="HEVC 12-bit",
+            notes="HEVC 4:2:0 at 12 bits. Main 12 is an RExt profile and "
+                  "ffprobe says Rext; BitDepth 12 comes from the pixel format, "
+                  "and almost nothing decodes it in hardware.",
+            video=Video(encoder="libx265", pix_fmt="yuv420p12le", args=x265,
+                        probed_profile="Rext"),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="p-av1-10", title="AV1 10-bit SDR",
+            notes="10-bit AV1 with no HDR tagging. The only other 10-bit "
+                  "file people tend to have is HDR, so a client that treats "
+                  "'10-bit' as 'HDR' tone-maps this for nothing.",
+            video=Video(encoder="libsvtav1", pix_fmt="yuv420p10le",
+                        args=("-preset", "10"), probed_profile="Main"),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="p-vp9-profile2", title="VP9 Profile 2 (10-bit)",
+            notes="10-bit VP9. Browsers that decode profile 0 happily often "
+                  "refuse profile 2.",
+            container="webm",
+            video=Video(encoder="libvpx-vp9", pix_fmt="yuv420p10le",
+                        args=("-deadline", "realtime", "-cpu-used", "8"),
+                        probed_profile="Profile 2"),
+            audios=(Audio(encoder="libopus"),),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="p-vp9-alpha", title="VP9 with alpha",
+            notes="VP9 with an alpha channel. WebM stores alpha as a second "
+                  "stream in BlockAdditional, so ffprobe's native decoder "
+                  "reports plain yuv420p and the only sign is the track's "
+                  "alpha_mode tag. A player that composites it shows the "
+                  "pattern over its own background; one that does not shows "
+                  "it opaque, which looks equally plausible.",
+            container="webm",
+            video=Video(encoder="libvpx-vp9", pix_fmt="yuva420p",
+                        args=("-deadline", "realtime", "-cpu-used", "8"),
+                        probed_pix_fmt="yuv420p", probed_profile="Profile 0"),
+            audios=(Audio(encoder="libopus"),),
+            tier="standard", **common,
+        ),
+        Recipe(
+            key="p-prores-4444", title="ProRes 4444 with alpha",
+            notes="ProRes 4444 carrying alpha. Encoded from 10-bit and decoded "
+                  "as 12-bit, which is what the format is: ffprobe reports "
+                  "yuva444p12le.",
+            container="mov",
+            video=Video(encoder="prores_ks", width=854, height=480,
+                        pix_fmt="yuva444p10le", args=("-profile:v", "4444"),
+                        probed_pix_fmt="yuva444p12le", probed_profile="4444"),
+            audios=(Audio(encoder="pcm_s16le"),),
+            tier="standard", **common,
+        ),
+    ]
+
+
+# --------------------------------------------------------------------------
+# Rotation
+# --------------------------------------------------------------------------
+
+#: (key suffix, title, rotation, hflip, notes). Shared by Test Media and Home
+#: Videos, because rotation is the commonest property of real home video and
+#: a client tested only in one library has not been tested in the other.
+ROTATIONS = (
+    ("portrait", "Portrait, unrotated", 0, False,
+     "A 720x1280 frame with no display matrix: tall because the pixels are "
+     "tall. The control for the rotated files — it must look exactly like "
+     "the 90 and 270 ones once those are turned."),
+    ("rot90", "Rotated 90", 90, False,
+     "1280x720 coded with a display matrix turning it 90 degrees "
+     "anticlockwise, the way a phone records portrait. The picture is stored "
+     "on its side, so upright text means the player applied the matrix."),
+    ("rot180", "Rotated 180", 180, False,
+     "Stored upside down with a matrix that turns it back. The server "
+     "reports Rotation -180."),
+    ("rot270", "Rotated 270", 270, False,
+     "Stored on its other side, turned 270 anticlockwise; ffprobe and the "
+     "server call it -90."),
+    ("mirror", "Mirrored", 0, True,
+     "A horizontally mirrored display matrix and no rotation, as a selfie "
+     "camera writes it. ffprobe reduces the matrix to one angle and reports "
+     "-180 — the same as the 180 file — and the server stores that number "
+     "and nothing else, so a client following Rotation shows this upside "
+     "down instead of mirrored. Only the matrix itself tells them apart."),
+)
+
+
+def _rotations() -> list[Recipe]:
+    out = []
+    for slug, title, rotation, hflip, notes in ROTATIONS:
+        w, h = (720, 1280) if slug == "portrait" else (1280, 720)
+        out.append(Recipe(
+            key=f"o-{slug}", title=title, group="Rotation", notes=notes,
+            container="mp4", duration=12,
+            video=Video(width=w, height=h, fps="30", rotation=rotation,
+                        hflip=hflip),
+        ))
+        out.append(Recipe(
+            key=f"home-phone-{slug}", title=title, group="2021 Phone",
+            notes=notes, container="mov", duration=8, library="Home Videos",
+            video=Video(width=w, height=h, fps="30", rotation=rotation,
+                        hflip=hflip, bitrate="2000k"),
+        ))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Seeking
+# --------------------------------------------------------------------------
+
+def _seeking() -> list[Recipe]:
+    hevc = ("-x265-params", "log-level=error")
+    return [
+        Recipe(
+            key="k-long-gop", title="600-frame GOP", duration=60,
+            notes="One keyframe every 600 frames — 25 seconds at 24 fps — "
+                  "with scene-cut detection off so the interval is exact. A "
+                  "seek lands up to 25 seconds from where it was asked to, "
+                  "unless the player decodes forward from the keyframe; "
+                  "trickplay extraction that only reads keyframes gets three "
+                  "images for a minute of video.",
+            video=Video(width=854, height=480, bitrate="800k", gop=600),
+            tier="standard", group="Seeking",
+        ),
+        Recipe(
+            key="k-no-cues", title="Matroska without Cues", duration=30,
+            notes="A Matroska file with its seek index removed: the Cues "
+                  "element and the SeekHead entry pointing at it are voided, "
+                  "everything else — including the duration — is intact. "
+                  "Seeking has to scan clusters instead of looking the "
+                  "position up, and anything that assumes an index exists "
+                  "(remuxers, trickplay, HTTP range seeking) is on its own.",
+            video=Video(width=854, height=480, bitrate="800k", cues=False),
+            group="Seeking",
+        ),
+        Recipe(
+            key="k-hevc-open-gop", title="HEVC open GOP", duration=20,
+            notes="HEVC whose keyframes after the first are CRA, not IDR, with "
+                  "leading pictures that reference the previous GOP. This is "
+                  "libx265's default, so every HEVC file in this library is "
+                  "already like it; this one says so and verify checks it. "
+                  "A seek to a CRA that does not discard the RASL pictures "
+                  "shows a flash of corruption.",
+            video=Video(encoder="libx265", width=854, height=480,
+                        bitrate="800k", args=hevc, open_gop=True),
+            group="Seeking",
+        ),
+        Recipe(
+            key="k-hevc-closed-gop", title="HEVC closed GOP", duration=20,
+            notes="The control: every keyframe an IDR, nothing referencing "
+                  "across it. The case that was missing — libx265 never writes "
+                  "it unless asked.",
+            video=Video(encoder="libx265", width=854, height=480,
+                        bitrate="800k", args=hevc, open_gop=False),
+            group="Seeking",
+        ),
+    ]
+
+
+# --------------------------------------------------------------------------
+# A VIDEO_TS folder
+# --------------------------------------------------------------------------
+#
+# What the server needs from one, read from source and measured on master
+# `4ed6ac128a` (runtime 16.03 s, and the transcode's concat list): a
+# folder named `VIDEO_TS` holding at least one `.vob` (`IsDvdDirectory`) —
+# no IFO is read anywhere. `MediaEncoder.GetPrimaryPlaylistVobFiles` then
+# picks what plays by *filename* alone: it drops `VIDEO_TS.VOB` and every
+# `*_0.VOB` (menus), and groups the rest by `RightPart('_')`, which is the
+# text after the **last** underscore. For `VTS_01_2` that is `2` — the
+# segment number, not the title set. With no VOB over 900 MB the group is
+# that of the first file, `1`, so the playlist is every title set's *first
+# segment*: `VTS_01_1` and `VTS_02_1`, skipping `VTS_01_2`, which belongs to
+# the main title. The fixture is shaped so that answer and the intended one
+# (title 1, both parts) differ in runtime and in what is burned into the
+# picture.
+
+DVD_TITLE = "DVD Folder Rip"
+#: key -> (filename inside VIDEO_TS, what the server does with it)
+DVD_FILES = {
+    "dvd-video-ts": ("VIDEO_TS.VOB",
+                     "The disc's first-play menu. Excluded by name; it must "
+                     "never play."),
+    "dvd-vts01-menu": ("VTS_01_0.VOB",
+                       "Title 1's menu. Excluded because the name ends _0."),
+    "dvd-vts01-1": ("VTS_01_1.VOB", "Title 1, segment 1 of 2: the main feature."),
+    "dvd-vts01-2": ("VTS_01_2.VOB", "Title 1, segment 2 of 2: the main feature, "
+                                    "continued. The server's playlist rule "
+                                    "drops this one."),
+    "dvd-vts02-1": ("VTS_02_1.VOB", "Title 2, segment 1: a bonus feature. The "
+                                    "server's playlist rule plays it straight "
+                                    "after title 1's first segment."),
+}
+DVD_SECONDS = {"dvd-video-ts": 4, "dvd-vts01-menu": 4, "dvd-vts01-1": 10,
+               "dvd-vts01-2": 10, "dvd-vts02-1": 6}
+
+
+def _dvd_folder() -> list[Recipe]:
+    return [
+        Recipe(
+            key=key, title=f"{DVD_TITLE} — {name}", group=DVD_TITLE,
+            notes=what, container="vob", duration=DVD_SECONDS[key],
+            library="DVD Folder",
+            video=Video(encoder="mpeg2video", width=720, height=480,
+                        fps="30000/1001", sar="8:9", bitrate="4000k"),
+            audios=(Audio(encoder="ac3", channels=2),),
+        )
+        for key, (name, what) in DVD_FILES.items()
+    ] + _dvd_big_title()
+
+
+# The other branch of the same method. A VOB of at least 900 MiB
+# (`900 * 1024 * 1024`, compared against the file's length) makes its
+# `RightPart('_')` a "big title", and every VOB sharing that text plays —
+# across title sets, exactly like the fallback. On a real disc the big file is
+# almost always segment 1, because DVD authoring splits a title at 1 GiB, and
+# then the branch gives the same answer as the fallback and nothing can tell
+# them apart. So here the big file is title 1's *second* segment: the branch
+# picks group `2`, plays `VTS_01_2` and `VTS_02_2` (844 s), where the fallback
+# would play `VTS_01_1` and `VTS_02_1` (36 s) and a disc player title 1 (870 s).
+# Three different runtimes, so the item's runtime alone says which rule ran.
+#
+# The size is real, not a sparse file or padding: 14 minutes of constant-rate
+# MPEG-2 at DVD's own ceiling comes to about 931 MiB, under the 1 GiB a VOB
+# may hold. Constant rate because the picture is synthetic and would
+# otherwise compress to a fraction of that. Standard tier, because a gigabyte
+# is not what minimal promises.
+
+DVD_BIG_TITLE = "DVD Big Title Rip"
+DVD_BIG_BYTES = 900 * 1024 * 1024
+#: key -> (filename inside VIDEO_TS, what the server does with it)
+DVD_BIG_FILES = {
+    "dvdbig-vts01-1": ("VTS_01_1.VOB", "Title 1, segment 1 of 2: under 900 "
+                                       "MiB, so it belongs to no big title "
+                                       "and the server skips it."),
+    "dvdbig-vts01-2": ("VTS_01_2.VOB", "Title 1, segment 2 of 2: the only VOB "
+                                       "over 900 MiB. Its segment number, 2, "
+                                       "becomes the big title."),
+    "dvdbig-vts02-1": ("VTS_02_1.VOB", "Title 2, segment 1: a bonus feature. "
+                                       "Skipped; it is segment 1."),
+    "dvdbig-vts02-2": ("VTS_02_2.VOB", "Title 2, segment 2: the bonus "
+                                       "continued. Played after title 1's "
+                                       "second segment, because it is also "
+                                       "segment 2."),
+}
+DVD_BIG_SECONDS = {"dvdbig-vts01-1": 30, "dvdbig-vts01-2": 840,
+                   "dvdbig-vts02-1": 6, "dvdbig-vts02-2": 4}
+#: Constant rate at DVD's ceiling, so the size follows from the duration.
+DVD_BIG_RATE = ("-minrate", "9000k", "-maxrate", "9000k", "-bufsize", "1835k")
+
+
+def _dvd_big_title() -> list[Recipe]:
+    out = []
+    for key, (name, what) in DVD_BIG_FILES.items():
+        big = key == "dvdbig-vts01-2"
+        out.append(Recipe(
+            key=key, title=f"{DVD_BIG_TITLE} — {name}", group=DVD_BIG_TITLE,
+            notes=what, container="vob", duration=DVD_BIG_SECONDS[key],
+            library="DVD Big Title", tier="standard",
+            min_bytes=DVD_BIG_BYTES if big else 0,
+            video=Video(encoder="mpeg2video", width=720, height=480,
+                        fps="30000/1001", sar="8:9",
+                        bitrate="9000k" if big else "4000k",
+                        args=DVD_BIG_RATE if big else ()),
+            audios=(Audio(encoder="ac3", channels=2, bitrate="192k"),),
+        ))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -1365,6 +1905,10 @@ def all_recipes() -> list[Recipe]:
     out += _containers()
     out += _subtitles()
     out += _color_and_motion()
+    out += _pixel_formats()
+    out += _rotations()
+    out += _seeking()
+    out += _dvd_folder()
     out += _structure()
     out += _audiobooks()
     _check_unique(out)

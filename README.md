@@ -110,12 +110,28 @@ licence filter, and adding them is a list entry each.
 ## What it covers
 
 **Video** H.264 baseline/main/high/high10/4:2:2 · HEVC main and main10 · AV1 ·
-VP9 · MPEG-2 · MPEG-4 ASP · Theora · WMV8 · Sorenson Spark · FFV1 · ProRes
+VP9 · MPEG-1 · MPEG-2 · MPEG-4 ASP · Theora · WMV8 · Sorenson Spark · FFV1 ·
+ProRes
+
+**Pixel formats** H.264 4:4:4 and monochrome 4:0:0 · full-range (0-255) ·
+HEVC 4:2:2 10-bit, 4:4:4 10-bit and 12-bit · AV1 10-bit SDR · VP9 profile 2 ·
+alpha in VP9 and ProRes 4444 · an odd 1279x719 frame and a 1918x1080 one
+
+**Stream properties** display-matrix rotation by 90, 180 and 270 and a
+mirrored one, in Test Media and as phone footage in Home Videos, beside an
+unrotated portrait control · variable frame rate in MP4 and in Matroska,
+which reports it as constant · a 600-frame GOP · Matroska with no Cues ·
+HEVC open and closed GOP · untagged colour, BT.601 on 1080p, and HDR10 with
+no static metadata — every one of them read back by `verify`
 
 **Audio** AAC 2.0/5.1/7.1 · AC-3 · E-AC-3 · DTS · TrueHD · FLAC 2.0/5.1/7.1 ·
 Opus 2.0/5.1 · Vorbis · MP3 · MP2 · ALAC · PCM 16/24-bit · mono
 
-**Containers** MKV · MP4 · MOV · TS · M2TS · WebM · AVI · FLV · Ogg · ASF · 3GP
+**Containers** MKV · MP4 · MOV · M4V · TS · M2TS · MTS · WebM · AVI · FLV ·
+Ogg · ASF · 3GP · MPEG-PS (`.mpg`) · a loose DVD `.vob` with a VobSub · a
+`VIDEO_TS` folder rip with no IFO files, shaped to show which VOBs the
+server's playlist rule actually picks, and (standard tier) a second one with
+a 932 MiB VOB that takes the rule's other branch
 
 **Subtitles** SRT, ASS and WebVTT embedded and as sidecars · ASS with styling,
 positioning, karaoke and an attached font · MP4 timed text · **PGS, VobSub
@@ -1193,7 +1209,7 @@ be checked mechanically. A QA library is not worth a copyright argument.
 python3 -m unittest discover -s tests -t .
 ```
 
-331 tests, well under a second, needing no ffmpeg, server or container
+567 tests, well under a second, needing no ffmpeg, server or container
 runtime. They cover the matrix's internal consistency, the licence rules, NFO
 output and determinism, ffmpeg argument assembly, the Books library's naming
 and archive rules, and the VobSub encoder.

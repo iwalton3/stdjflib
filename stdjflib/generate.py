@@ -21,7 +21,7 @@ import os
 import shutil
 import tempfile
 
-from . import ff, pgs, subs, vobsub
+from . import ff, pgs, recipes, subs, vobsub
 from .recipes import Recipe, Sub
 
 # Distinct pitch per channel, in the order ffmpeg lays each layout out.
@@ -59,7 +59,18 @@ MUXERS = {
     # is what a real `.m4b` carries.
     "m4b": "ipod",
     "m4a": "ipod",
+    # `ipod` again, for the same reason: it is ffmpeg's own pick for `.m4v`
+    # and stamps the `M4V ` brand a real one carries.
+    "m4v": "ipod",
+    "mts": "mpegts",
+    # A program stream. `mpeg` is MPEG-1 Systems; `vob` is the MPEG-2 PS
+    # flavour DVDs use, and the one that will carry a dvd_subtitle stream.
+    "mpg": "mpeg",
+    "vob": "vob",
 }
+
+#: Containers that are Matroska underneath, so the Cues-stripping applies.
+MATROSKA = {"mkv", "webm", "mka", "mks"}
 
 # Codecs that ffmpeg refuses without an explicit opt-in.
 EXPERIMENTAL = {"dca", "truehd", "opus"}
@@ -130,6 +141,14 @@ def _video_filters(rec: Recipe, label_file: str | None,
     assert v is not None
     chain: list[str] = []
 
+    if _source_size(v) != v.display_size:
+        # `testsrc2` rounds an odd size down to even without a word, so an
+        # odd frame is drawn one pixel larger and scaled to the exact size.
+        # `setsar=1` because scale would otherwise keep the picture's shape
+        # by giving it a 11504:11511 sample aspect, which is a different
+        # fixture.
+        chain.append("scale={}:{},setsar=1".format(*v.display_size))
+
     if v.telecine:
         # Source runs at film rate; telecine takes it to 29.97 with 3:2 pulldown.
         chain.append("telecine=pattern=23")
@@ -141,7 +160,7 @@ def _video_filters(rec: Recipe, label_file: str | None,
         # Static description, read from a file so a title containing ':' or '%'
         # cannot corrupt the graph. Sized relative to the frame so it stays
         # legible from 240p to 8K.
-        size = max(14, v.height // 22)
+        size = max(14, v.display_size[1] // 22)
         # An explicit fontfile is not optional. Without it drawtext falls back
         # to whatever freetype picks, which on most systems has no CJK — and
         # these labels name audio tracks in their own language, so the
@@ -167,8 +186,41 @@ def _video_filters(rec: Recipe, label_file: str | None,
     if v.sar:
         chain.append(f"setsar={v.sar.replace(':', '/')}")
 
+    # The picture is drawn upright, then turned the *opposite* way to the
+    # display matrix, so a player that honours the matrix shows it upright
+    # and one that ignores it shows it turned. ffmpeg's rotation is
+    # anticlockwise, so undoing 90 is a clockwise transpose.
+    chain += _UNDO_ROTATION[v.rotation % 360]
+    if v.hflip:
+        chain.append("hflip")
+
+    if v.color_range == "pc":
+        # A real level conversion, not just a label: limited-range pixels
+        # tagged full range would be a different (and wrong) fixture.
+        chain.append("scale=out_range=pc")
+    if v.color_tags and any(dataclasses.astuple(v.color_tags)):
+        tags = v.color_tags
+        params = [f"{name}={value}" for name, value in (
+            ("color_primaries", tags.primaries), ("color_trc", tags.transfer),
+            ("colorspace", tags.matrix)) if value]
+        chain.append("setparams=" + ":".join(params))
+
     chain.append(f"format={v.pix_fmt}")
     return chain
+
+
+_UNDO_ROTATION = {
+    0: [],
+    90: ["transpose=clock"],
+    180: ["hflip", "vflip"],
+    270: ["transpose=cclock"],
+}
+
+
+def _source_size(v) -> tuple[int, int]:
+    """What `testsrc2` is asked for: the display size, rounded up to even."""
+    w, h = v.display_size
+    return w + (w % 2), h + (h % 2)
 
 
 def _audio_source(a, duration: int) -> tuple[str, str]:
@@ -202,7 +254,27 @@ def describe(rec: Recipe) -> str:
             bits.append("3:2 pulldown")
         if v.hdr:
             bits.append(v.hdr.upper())
+        if v.vfr:
+            bits[2] = "VFR " + "/".join(f"{_fps_float(f):g}" for f in v.vfr)
         lines.append("  ".join(bits))
+        extra = []
+        if v.rotation or v.hflip:
+            extra.append(f"display matrix: rotate {v.rotation}"
+                         + (" + mirror" if v.hflip else ""))
+        if v.color_range:
+            extra.append(f"range {v.color_range}")
+        if v.color_tags is not None:
+            t = v.color_tags
+            extra.append("colour " + "/".join(
+                x or "untagged" for x in (t.primaries, t.transfer, t.matrix)))
+        if v.gop:
+            extra.append(f"GOP {v.gop}")
+        if v.open_gop is not None:
+            extra.append("open GOP" if v.open_gop else "closed GOP")
+        if not v.cues:
+            extra.append("no Cues")
+        if extra:
+            lines.append("  ".join(extra))
     else:
         lines.append("no video stream")
 
@@ -522,12 +594,36 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
             label_file = os.path.join(workdir, "label.txt").replace("\\", "/")
             with open(label_file, "w", encoding="utf-8") as fh:
                 fh.write(describe(rec) + "\n")
-        argv += ["-f", "lavfi", "-i",
-                 f"testsrc2=size={v.width}x{v.height}:rate={src_fps}"]
+        sw, sh = _source_size(v)
         chain = _video_filters(rec, label_file, font_file)
-        filter_parts.append(f"[{idx}:v]{','.join(chain)}[vout]")
+        if v.vfr:
+            # One source per segment, joined by `concat`, which keeps each
+            # segment's own timestamps. A millisecond timebase holds 24, 30
+            # and 60 fps intervals alike, to the nearest millisecond.
+            seg = rec.duration / len(v.vfr)
+            heads = []
+            for n, rate in enumerate(v.vfr):
+                argv += ["-f", "lavfi", "-i",
+                         f"testsrc2=size={sw}x{sh}:rate={rate}:duration={seg:g}"]
+                filter_parts.append(f"[{idx}:v]settb=1/1000[seg{n}]")
+                heads.append(f"[seg{n}]")
+                idx += 1
+            filter_parts.append(
+                f"{''.join(heads)}concat=n={len(v.vfr)}:v=1:a=0,"
+                f"{','.join(chain)}[vout]")
+        else:
+            if v.rotation or v.hflip:
+                # Input options, so they belong to this `-i`. `-noautorotate`
+                # is what stops ffmpeg baking the matrix into the pixels and
+                # dropping it, which it otherwise does silently on any encode.
+                argv += ["-noautorotate", "-display_rotation", str(v.rotation)]
+                if v.hflip:
+                    argv += ["-display_hflip"]
+            argv += ["-f", "lavfi", "-i",
+                     f"testsrc2=size={sw}x{sh}:rate={src_fps}"]
+            filter_parts.append(f"[{idx}:v]{','.join(chain)}[vout]")
+            idx += 1
         maps += ["-map", "[vout]"]
-        idx += 1
 
     # --- audio inputs ---
     audio_idx = []
@@ -578,26 +674,49 @@ def build_command(rec: Recipe, out_path: str, workdir: str, *,
     # --- video codec ---
     if v is not None:
         encoder = video_encoder or v.encoder
-        codec_args += ["-c:v", encoder, "-b:v", v.bitrate, "-r", v.fps]
+        codec_args += ["-c:v", encoder, "-b:v", v.bitrate]
+        if v.vfr:
+            # No `-r`: that would resample onto one rate and undo the point.
+            codec_args += ["-fps_mode", "passthrough"]
+        else:
+            codec_args += ["-r", v.fps]
         # Encoder-specific args (x265-params, profiles) only make sense for the
         # encoder they were written for.
+        extra_x265 = []
         if encoder == v.encoder:
-            codec_args += list(v.args)
+            vargs = list(v.args)
             if v.hdr:
-                codec_args += _hdr_args(v)
+                vargs += _hdr_args(v)
+            if encoder == "libx265":
+                if v.open_gop is not None:
+                    extra_x265.append(f"open-gop={int(v.open_gop)}")
+                if v.gop:
+                    extra_x265.append("scenecut=0")
+                vargs = _merge_x265_params(vargs, extra_x265)
+            codec_args += vargs
         elif v.hdr:
-            codec_args += ["-color_primaries", "bt2020", "-colorspace", "bt2020nc",
-                           "-color_trc",
-                           "smpte2084" if v.hdr == "hdr10" else "arib-std-b67"]
+            tags = recipes.HDR_TAGS[v.hdr]
+            codec_args += ["-color_primaries", tags.primaries,
+                           "-colorspace", tags.matrix,
+                           "-color_trc", tags.transfer]
+        if v.color_range:
+            codec_args += ["-color_range", v.color_range]
         if v.interlace:
             codec_args += ["-flags", "+ilme+ildct",
                            "-top", "1" if v.interlace == "tff" else "0"]
             if encoder == "libx264":
                 codec_args += ["-x264opts",
                                "tff=1" if v.interlace == "tff" else "bff=1"]
-        if encoder in ("libx264", "libx265"):
+        if v.gop:
+            # Exactly `gop` frames apart: scene-cut detection would otherwise
+            # add keyframes wherever it liked and shorten the gaps.
+            codec_args += ["-g", str(v.gop), "-keyint_min", str(v.gop)]
+            if encoder == "libx264":
+                codec_args += ["-sc_threshold", "0"]
+        elif encoder in ("libx264", "libx265"):
             # Short GOPs keep seeking honest on files this small.
-            codec_args += ["-g", str(max(12, int(_fps_float(v.fps) * 2)))]
+            top = max(_fps_float(f) for f in (v.vfr or (v.fps,)))
+            codec_args += ["-g", str(max(12, int(top * 2)))]
 
     # --- audio codecs ---
     for n, a in enumerate(embedded_audios(rec)):
@@ -642,7 +761,30 @@ def _default_audio_bitrate(a) -> str:
     return f"{min(kb, 1536)}k"
 
 
+def _merge_x265_params(args: list[str], extra: list[str]) -> list[str]:
+    """Fold `extra` into the last `-x265-params`, or add one.
+
+    The option does not accumulate: a second `-x265-params` replaces the
+    first, so a recipe's `log-level=error` and an `open-gop=0` added here
+    would otherwise cost each other.
+    """
+    if not extra:
+        return args
+    args = list(args)
+    for i in range(len(args) - 2, -1, -1):
+        if args[i] == "-x265-params":
+            args[i + 1] = args[i + 1] + ":" + ":".join(extra)
+            return args
+    return args + ["-x265-params", ":".join(extra)]
+
+
 def _hdr_args(v) -> list[str]:
+    if v.hdr == "hdr10-bare":
+        # PQ and BT.2020 in the VUI, and nothing else: no `hdr10=1`, which
+        # would emit a content-light SEI even with no `max-cll` given.
+        return ["-x265-params", ("log-level=error:repeat-headers=1"
+                                 ":colorprim=bt2020:transfer=smpte2084"
+                                 ":colormatrix=bt2020nc")]
     if v.hdr == "hdr10":
         params = (
             "log-level=error:hdr10=1:hdr10-opt=1:repeat-headers=1"
@@ -658,6 +800,121 @@ def _hdr_args(v) -> list[str]:
                 "-x265-params", ("log-level=error:colorprim=bt2020"
                                  ":transfer=arib-std-b67:colormatrix=bt2020nc")]
     return []
+
+
+# --------------------------------------------------------------------------
+# Matroska without an index
+# --------------------------------------------------------------------------
+
+_SEGMENT = 0x18538067
+_SEEKHEAD = 0x114D9B74
+_SEEK = 0x4DBB
+_SEEK_ID = 0x53AB
+_CUES = 0x1C53BB6B
+_VOID = 0xEC
+
+
+def _ebml_id(buf: bytes, pos: int) -> tuple[int, int]:
+    """An element id, marker bits kept, and its length in bytes."""
+    first = buf[pos]
+    length = 1
+    while length <= 4 and not first & (0x80 >> (length - 1)):
+        length += 1
+    return int.from_bytes(buf[pos:pos + length], "big"), length
+
+
+def _ebml_size(buf: bytes, pos: int) -> tuple[int | None, int]:
+    """A data size with its marker stripped (None if 'unknown'), and its length."""
+    first = buf[pos]
+    length = 1
+    while length <= 8 and not first & (0x80 >> (length - 1)):
+        length += 1
+    value = first & ((0x80 >> (length - 1)) - 1)
+    for b in buf[pos + 1:pos + length]:
+        value = (value << 8) | b
+    if value == (1 << (7 * length)) - 1:
+        return None, length
+    return value, length
+
+
+def _void(buf: bytearray, start: int, end: int) -> None:
+    """Overwrite `buf[start:end]` with one EBML Void element of exactly that size.
+
+    The shortest size field that can describe the rest is used, so an element
+    as small as two bytes can be voided; the payload is left as it was, since
+    a Void's contents are by definition ignored.
+    """
+    total = end - start
+    for width in range(1, 9):
+        payload = total - 1 - width
+        if 0 <= payload < (1 << (7 * width)) - 1:
+            break
+    else:  # pragma: no cover - a top-level element this large is not ours
+        raise ValueError("element too large to void")
+    buf[start] = _VOID
+    buf[start + 1:start + 1 + width] = (
+        payload | (1 << (7 * width))).to_bytes(width, "big")
+
+
+def strip_cues(path: str) -> bool:
+    """Turn a Matroska file's Cues, and the SeekHead entry naming them, into Void.
+
+    ffmpeg has no switch for this: its two ways of writing no index —
+    `-live 1` and a non-seekable output — also drop the segment duration, so
+    a file made either way is missing two things and tests neither cleanly.
+    Voiding in place keeps every byte offset, so the SeekHead's other entries
+    and the clusters stay exactly where they were. Returns whether there was
+    anything to strip.
+    """
+    with open(path, "rb") as fh:
+        buf = bytearray(fh.read())
+    pos = 0
+    found = False
+    while pos < len(buf):
+        eid, n = _ebml_id(buf, pos)
+        size, m = _ebml_size(buf, pos + n)
+        body = pos + n + m
+        if eid != _SEGMENT:
+            pos = body + (size or 0)
+            continue
+        end = len(buf) if size is None else body + size
+        child = body
+        while child < end:
+            cid, cn = _ebml_id(buf, child)
+            csize, cm = _ebml_size(buf, child + cn)
+            cbody = child + cn + cm
+            if csize is None:
+                break  # an unknown-size cluster runs to the end
+            if cid == _CUES:
+                _void(buf, child, cbody + csize)
+                found = True
+            elif cid == _SEEKHEAD:
+                seek = cbody
+                while seek < cbody + csize:
+                    sid, sn = _ebml_id(buf, seek)
+                    ssize, sm = _ebml_size(buf, seek + sn)
+                    sbody = seek + sn + sm
+                    if sid == _SEEK and _seek_names(buf, sbody, sbody + ssize) == _CUES:
+                        _void(buf, seek, sbody + ssize)
+                    seek = sbody + ssize
+            child = cbody + csize
+        break
+    if found:
+        with open(path, "wb") as fh:
+            fh.write(buf)
+    return found
+
+
+def _seek_names(buf: bytes, start: int, end: int) -> int | None:
+    pos = start
+    while pos < end:
+        eid, n = _ebml_id(buf, pos)
+        size, m = _ebml_size(buf, pos + n)
+        body = pos + n + m
+        if eid == _SEEK_ID:
+            return int.from_bytes(buf[body:body + size], "big")
+        pos = body + size
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -714,6 +971,9 @@ def build(rec: Recipe, out_path: str, cfg, *, allow_hw: bool = False) -> Result:
             return Result(rec, out_path, sidecars=tuple(sidecars))
 
         ff.run(argv, verbose=cfg.verbose)
+
+        if rec.video and not rec.video.cues:
+            strip_cues(tmp)
 
         if rec.broken == "truncate":
             size = os.path.getsize(tmp)

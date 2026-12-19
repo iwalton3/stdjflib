@@ -17,6 +17,7 @@ import concurrent.futures as futures
 import dataclasses
 import json
 import os
+import subprocess
 
 from . import artwork, config, ff, origin, recipes, strm
 
@@ -53,6 +54,11 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
 
     if not os.path.exists(path):
         return [f"{rec.key}: missing ({path})"]
+    # A size is a claim the probe cannot see, and for these the size is the
+    # fixture: one byte short and the server takes a different branch.
+    if rec.min_bytes and os.path.getsize(path) < rec.min_bytes:
+        return [f"{rec.key}: {os.path.getsize(path)} bytes, expected at least "
+                f"{rec.min_bytes}"]
 
     data = ff.probe(path, cfg.ffprobe)
     if not data:
@@ -85,6 +91,8 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
                     rec.video.sar, rec.video.sar.replace(":", "/")):
                 issues.append(f"{rec.key}: SAR is {v.get('sample_aspect_ratio')}, "
                               f"expected {rec.video.sar}")
+            issues += [f"{rec.key}: {msg}"
+                       for msg in check_video_stream(rec, v, path, cfg)]
     elif video:
         issues.append(f"{rec.key}: has a video stream but should not")
 
@@ -127,6 +135,285 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
                           f"expected {list(want_codecs)}")
 
     return issues
+
+
+# --------------------------------------------------------------------------
+# Video stream properties
+# --------------------------------------------------------------------------
+
+#: The display matrix ffmpeg writes for each (rotation, mirrored) a recipe
+#: can ask for, as the four 16.16 entries of the 2x2 part (a, b, c, d) in
+#: units. Measured, not derived: written down here rather than computed from
+#: the angle, because "the angle" is exactly what loses the mirror. ffprobe's
+#: own `rotation` reduces a pure mirror to -180, the same number as a
+#: 180-degree turn; only the matrix tells them apart.
+_DISPLAY_MATRICES = {
+    (90, False): (0, -1, 1, 0),
+    (180, False): (-1, 0, 0, -1),
+    (270, False): (0, 1, -1, 0),
+    (0, True): (-1, 0, 0, 1),
+}
+
+#: And the `rotation` ffprobe — and so the server's `MediaStream.Rotation` —
+#: reports for each. Note the mirror.
+_PROBED_ROTATION = {(90, False): 90, (180, False): -180, (270, False): -90,
+                    (0, True): -180}
+
+_MP4_FAMILY = {"mp4", "mov", "m4v", "3gp"}
+
+
+def _side(stream: dict, kind: str) -> dict | None:
+    for d in stream.get("side_data_list", []) or []:
+        if d.get("side_data_type") == kind:
+            return d
+    return None
+
+
+def _matrix(text: str) -> tuple[int, ...]:
+    """ffprobe's hexdump-style display matrix, as its 2x2 part, in units."""
+    nums = []
+    for line in text.strip().splitlines():
+        nums += [int(x) for x in line.split(":", 1)[1].split()]
+    if len(nums) < 5:
+        return ()
+    return tuple(round(n / 65536) for n in (nums[0], nums[1], nums[3], nums[4]))
+
+
+def _tag(stream: dict, field: str) -> str | None:
+    value = stream.get(field)
+    return None if value in (None, "", "unknown") else value
+
+
+def check_video_stream(rec, v: dict, path: str, cfg) -> list[str]:
+    """Everything a `Video` claims about its stream beyond codec and size.
+
+    Each property is read back off the file, because each was learned the
+    hard way to be something ffmpeg can silently not do: the ProRes recipe
+    asked for yuv420p and got yuv422p10le, `-color_primaries` from a
+    filtergraph is dropped without a word, autorotate bakes a display matrix
+    into the pixels and deletes it, and `testsrc2` rounds an odd size down.
+    """
+    want = rec.video
+    out = []
+    if v.get("pix_fmt") != want.expected_pix_fmt:
+        out.append(f"pix_fmt is {v.get('pix_fmt')}, expected "
+                   f"{want.expected_pix_fmt}")
+    if want.probed_profile and v.get("profile") != want.probed_profile:
+        out.append(f"profile is {v.get('profile')!r}, expected "
+                   f"{want.probed_profile!r}")
+    if want.pix_fmt.startswith("yuva") and not (
+            v.get("pix_fmt") or "").startswith("yuva"):
+        # WebM keeps VP9's alpha outside the pixel format; the track tag is
+        # the only trace of it a demuxer exposes.
+        if (v.get("tags") or {}).get("alpha_mode") != "1":
+            out.append("alpha was asked for and the stream carries none")
+
+    if want.color_range and v.get("color_range") != want.color_range:
+        out.append(f"color_range is {v.get('color_range')}, expected "
+                   f"{want.color_range}")
+    color = want.expected_color
+    if color is not None:
+        got = (_tag(v, "color_primaries"), _tag(v, "color_transfer"),
+               _tag(v, "color_space"))
+        expected = (color.primaries, color.transfer, color.matrix)
+        if got != expected:
+            out.append(f"colour (primaries, transfer, matrix) is {got}, "
+                       f"expected {expected}")
+
+    dm = _side(v, "Display Matrix")
+    turn = (want.rotation % 360, want.hflip)
+    if turn == (0, False):
+        if dm:
+            out.append(f"has a display matrix (rotation {dm.get('rotation')}) "
+                       f"and should not")
+    elif not dm:
+        out.append("no display matrix — autorotate baked it into the "
+                   "pixels, or it was never written")
+    else:
+        got = _matrix(dm.get("displaymatrix", ""))
+        if got != _DISPLAY_MATRICES[turn]:
+            out.append(f"display matrix is {got}, expected "
+                       f"{_DISPLAY_MATRICES[turn]}")
+        if dm.get("rotation") != _PROBED_ROTATION[turn]:
+            out.append(f"probed rotation is {dm.get('rotation')}, expected "
+                       f"{_PROBED_ROTATION[turn]}")
+
+    if want.vfr:
+        out += _check_vfr(rec, v, path, cfg)
+    if want.gop:
+        keys = [i for i, (_pts, key) in enumerate(_packets(path, cfg)) if key]
+        gaps = [b - a for a, b in zip(keys, keys[1:])]
+        if not gaps or any(g != want.gop for g in gaps):
+            out.append(f"keyframe intervals are {gaps}, expected every "
+                       f"{want.gop} frames")
+    if want.open_gop is not None:
+        # HEVC nal_unit_type 21 is CRA, the open-GOP random access point.
+        nals = {val for name, val in _trace(path, cfg, 150)
+                if name == "nal_unit_type"}
+        if want.open_gop and "21" not in nals:
+            out.append(f"open GOP asked for and no CRA picture found "
+                       f"(NAL types {sorted(nals)})")
+        if not want.open_gop and "21" in nals:
+            out.append("closed GOP asked for and a CRA picture is present")
+    if want.monochrome:
+        idc = [val for name, val in _trace(path, cfg, 1)
+               if name == "chroma_format_idc"]
+        if idc[:1] != ["0"]:
+            out.append(f"chroma_format_idc is {idc[:1]}, expected 0 (4:0:0)")
+    if not want.cues:
+        ids = mkv_segment_children(path)
+        if ids is None:
+            out.append("not a readable Matroska file")
+        elif _CUES in ids:
+            out.append("still has a Cues element")
+        elif _CLUSTER not in ids:
+            out.append("no clusters found — the EBML walk went wrong")
+    if want.hdr in ("hdr10", "hdr10-bare"):
+        kinds = _first_frame_side_data(path, cfg)
+        static = {"Mastering display metadata", "Content light level metadata"}
+        if want.hdr == "hdr10" and not static <= kinds:
+            out.append(f"HDR10 without its static metadata: {sorted(kinds)}")
+        if want.hdr == "hdr10-bare" and static & kinds:
+            out.append(f"bare HDR10 carries {sorted(static & kinds)}")
+    return out
+
+
+def _check_vfr(rec, v: dict, path: str, cfg) -> list[str]:
+    """Count the frames in each segment's window against that segment's rate.
+
+    Not a header comparison alone, because the header is the thing that can
+    lie: Matroska reports this file as constant 24 fps.
+    """
+    out = []
+    rates = rec.video.vfr
+    seg = rec.duration / len(rates)
+    pts = sorted(p for p, _key in _packets(path, cfg))
+    for n, rate in enumerate(rates):
+        got = sum(1 for p in pts if n * seg - 1e-3 <= p < (n + 1) * seg - 1e-3)
+        num, _, den = rate.partition("/")
+        wanted = seg * float(num) / float(den or 1)
+        if abs(got - wanted) > 2:
+            out.append(f"segment {n + 1} holds {got} frames, expected "
+                       f"{wanted:g} at {rate} fps")
+    if rec.container in _MP4_FAMILY and (
+            v.get("r_frame_rate") == v.get("avg_frame_rate")):
+        out.append(f"r_frame_rate and avg_frame_rate agree "
+                   f"({v.get('r_frame_rate')}), so it reads as constant")
+    return out
+
+
+def _packets(path: str, cfg) -> list[tuple[float, bool]]:
+    """(pts seconds, is keyframe) for each video packet, in file order."""
+    argv = [cfg.ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path]
+    try:
+        text = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=300).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in text.splitlines():
+        pts, _, flags = line.partition(",")
+        if pts and pts != "N/A":
+            out.append((float(pts), "K" in flags))
+    return out
+
+
+def _trace(path: str, cfg, packets: int) -> list[tuple[str, str]]:
+    """(syntax element, value) pairs from the first video packets' headers.
+
+    ffprobe has no field for `chroma_format_idc` or a NAL unit's type, so the
+    bitstream is read with `trace_headers`, which logs every syntax element
+    the parser decodes.
+    """
+    argv = [cfg.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "trace",
+            "-i", path, "-map", "0:v:0", "-c", "copy", "-frames:v",
+            str(packets), "-bsf:v", "trace_headers", "-f", "null", "-"]
+    try:
+        text = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=300).stderr
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_trace(text)
+
+
+def parse_trace(text: str) -> list[tuple[str, str]]:
+    """`[trace_headers @ 0x..] 33   chroma_format_idc   1 = 0` -> (name, "0")."""
+    out = []
+    for line in text.splitlines():
+        if "[trace_headers" not in line or " = " not in line:
+            continue
+        left, _, value = line.rpartition(" = ")
+        fields = left.split("]", 1)[-1].split()
+        if len(fields) >= 3:
+            out.append((fields[1], value.strip()))
+    return out
+
+
+def _first_frame_side_data(path: str, cfg) -> set[str]:
+    argv = [cfg.ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", "%+#1", "-show_entries",
+            "frame_side_data=side_data_type", "-of", "json", path]
+    try:
+        data = json.loads(subprocess.run(argv, capture_output=True, text=True,
+                                         timeout=120).stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return set()
+    return {d.get("side_data_type") for f in data.get("frames", [])
+            for d in f.get("side_data_list", [])}
+
+
+_SEGMENT = 0x18538067
+_CLUSTER = 0x1F43B675
+_CUES = 0x1C53BB6B
+
+
+def mkv_segment_children(path: str) -> list[int] | None:
+    """The element ids directly inside a Matroska Segment, in order.
+
+    A second EBML reader rather than a call into `generate.strip_cues`, for
+    the usual reason: a check that shares the code it checks shares its
+    bugs. This one walks by size alone and never interprets a payload.
+    """
+    try:
+        with open(path, "rb") as fh:
+            buf = fh.read()
+    except OSError:
+        return None
+
+    def vint(pos: int, keep_marker: bool) -> tuple[int, int, bool]:
+        first = buf[pos]
+        width = 1
+        while width <= 8 and not first & (0x80 >> (width - 1)):
+            width += 1
+        value = first if keep_marker else first & (0xFF >> width)
+        for b in buf[pos + 1:pos + width]:
+            value = (value << 8) | b
+        unknown = not keep_marker and value == (1 << (7 * width)) - 1
+        return value, width, unknown
+
+    pos = 0
+    try:
+        while pos < len(buf):
+            eid, n, _ = vint(pos, True)
+            size, m, unknown = vint(pos + n, False)
+            body = pos + n + m
+            if eid != _SEGMENT:
+                pos = body + size
+                continue
+            end = len(buf) if unknown else body + size
+            ids = []
+            while body < end:
+                cid, n, _ = vint(body, True)
+                size, m, unknown = vint(body + n, False)
+                ids.append(cid)
+                if unknown:
+                    break
+                body += n + m + size
+            return ids
+    except IndexError:
+        return None
+    return None
 
 
 def _artwork_kind(name: str) -> str | None:
