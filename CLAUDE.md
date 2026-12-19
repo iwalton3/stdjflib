@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (548 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -39,7 +39,7 @@ filter or muxer problem.
 | `stdjflib/generate.py` | Recipe → ffmpeg invocation → file |
 | `stdjflib/vobsub.py` | the hand-written VobSub (.idx/.sub) encoder |
 | `stdjflib/pgs.py` | the hand-written PGS (.sup) encoder, on `vobsub`'s raster |
-| `stdjflib/subs.py` | subtitle sample text and the SRT/ASS/VTT writers |
+| `stdjflib/subs.py` | subtitle sample text and the SRT/ASS/SSA/VTT/SAMI/MicroDVD writers |
 | `stdjflib/books.py` | the hand-written EPUB, PDF, CBZ/CBT and comic-metadata writers, and the derived filler text the long ones are filled with |
 | `stdjflib/boxsets.py` | `collection.xml`, and the Emby-dialect parser it is written against |
 | `stdjflib/strm.py` | `.strm` stream files, and the parsing rule they are written against |
@@ -1048,6 +1048,26 @@ runs before provisioning for the same reason — a mount the container cannot
 traverse should fail loudly and early, not look like an empty library. FUSE
 mounts are the usual culprit; rootless podman handles sshfs here, rootful
 Docker may not see it at all if the mount postdates the daemon.
+
+**A sidecar's flags are read by three different rules, and `hi` is Hindi.**
+`ExternalPathParser` reads the tokens after the video's stem right to left.
+`default` and `forced`/`foreign` are tested first and with **`Contains`**, so
+a title with those letters in it — `Enforced Silence` — is a forced flag and
+the title is dropped. Then the token is tried as a *language*, and only then
+compared with `cc`/`hi`/`sdh` using **`Equals`**. `hi` is Hindi's two-letter
+code, so `Movie.hi.srt` is a Hindi track and not a hearing-impaired one;
+`Movie.eng.hi.srt` works only because of a special case that fires when a
+language arrives while the language found so far is Hindi — and since it is
+keyed on the *language*, `Movie.eng.hin.srt` is read as English SDH as well.
+A second language anywhere else becomes the title. `generate.sidecar_name`
+therefore spells the flag `sdh`, which no language claims, and `s-flags`
+spells every other way on purpose; `recipes.SUBTITLE_FLAG_CASES` is the table
+and `tests/test_subs.py:parse_flags` restates the parser to hold it. Read
+from source at `4ed6ac128a`, **not yet measured** — `docs/COVERAGE_GAPS.md`
+§12 lists what to measure. Next to it, §13: an `.ssa` sidecar probes as
+`ass`, because ffmpeg has one demuxer for both — so a codec test for `"ssa"`
+never matches that sidecar, and only the paths keyed on the file extension
+(`SubtitleEncoder` picks its parser that way) know it is SSA.
 
 **In a photos library, a filename decides whether an image is an item.**
 `PhotoResolver` drops an image two ways, both silently and both by prefix.

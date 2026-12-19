@@ -1,4 +1,4 @@
-"""Subtitle sample text and the SRT / ASS / VTT writers.
+"""Subtitle sample text and the SRT / ASS / SSA / VTT / SAMI / MicroDVD writers.
 
 The point of the multi-script samples is font fallback and bidirectional
 layout, so each script gets real sentences in that script rather than
@@ -162,20 +162,127 @@ def ass(duration: int, script: str, lang: str, label: str,
     return "\n".join(body) + "\n"
 
 
-WRITERS = {"subrip": srt, "srt": srt, "webvtt": vtt, "vtt": vtt, "ass": ass}
+# SubStation Alpha v4 -- the format ASS replaced, and not a subset of it.
+# Three things differ and each is a way to misread the file as ASS: the
+# section is `[V4 Styles]`, colours are *decimal* BGR, and `Alignment` is the
+# legacy scheme (1-3 bottom, +4 top, +8 middle) rather than a numpad. So the
+# `Top` style's 6 is top centre here and would be middle *right* read as ASS;
+# the second cue uses it, and where it lands says which reading the client did.
+_SSA_HEADER = """[Script Info]
+ScriptType: v4.00
+PlayResX: 1280
+PlayResY: 720
+
+[V4 Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+Style: Default,{font},48,16777215,255,0,0,0,0,1,2,1,2,20,20,30,0,1
+Style: Top,{font},44,65535,255,0,0,-1,0,1,2,1,6,20,20,30,0,1
+
+[Events]
+Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def ssa(duration: int, script: str, lang: str, label: str,
+        *, forced: bool = False, font: str = "DejaVu Sans") -> str:
+    body = [_SSA_HEADER.format(font=font)]
+    for i, (start, end, text) in enumerate(
+            cues(duration, script, lang, label, forced=forced)):
+        style = "Top" if i == 1 and not forced else "Default"
+        if style == "Top":
+            text += " (top centre)"
+        text = text.replace("\n", "\\N")
+        # SSA times are H:MM:SS.cc -- one hour digit, centiseconds.
+        body.append(
+            f"Dialogue: Marked=0,{_ts(start, '.')[1:-1]},{_ts(end, '.')[1:-1]},"
+            f"{style},,0000,0000,0000,,{text}"
+        )
+    return "\n".join(body) + "\n"
+
+
+def _html(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("\n", "<br>"))
+
+
+# SAMI's language lives in a CSS class, and nothing on the server reads it --
+# the language comes from the filename like every other sidecar -- but a
+# SAMI file with no class is not one any real encoder writes.
+_SAMI_CLASS = {"eng": ("ENUSCC", "en-US"), "fra": ("FRFRCC", "fr-FR"),
+               "deu": ("DEDECC", "de-DE")}
+
+
+def sami(duration: int, script: str, lang: str, label: str,
+         *, forced: bool = False) -> str:
+    """SAMI: HTML-ish markup timed in milliseconds.
+
+    Each cue is cleared by an `&nbsp;` SYNC rather than by the next one,
+    because without it a cue stays up across the gap until the next starts.
+    """
+    cls, code = _SAMI_CLASS.get(lang, ("ENUSCC", "en-US"))
+    out = ["<SAMI>", "<HEAD>", f"<TITLE>{_html(label)}</TITLE>",
+           '<STYLE TYPE="text/css">', "<!--",
+           "P { font-family: sans-serif; text-align: center; }",
+           f".{cls} {{ Name: {label}; lang: {code}; }}", "-->", "</STYLE>",
+           "</HEAD>", "<BODY>"]
+    for start, end, text in cues(duration, script, lang, label, forced=forced):
+        out.append(f"<SYNC Start={int(round(start * 1000))}>"
+                   f"<P Class={cls}>{_html(text)}</P></SYNC>")
+        out.append(f"<SYNC Start={int(round(end * 1000))}>"
+                   f"<P Class={cls}>&nbsp;</P></SYNC>")
+    out += ["</BODY>", "</SAMI>"]
+    return "\n".join(out) + "\n"
+
+
+def _frame_rate(fps: str) -> float:
+    if "/" in fps:
+        num, den = fps.split("/")
+        return int(num) / int(den)
+    return float(fps)
+
+
+def microdvd(duration: int, script: str, lang: str, label: str,
+             *, forced: bool = False, fps: str = "24") -> str:
+    """MicroDVD: `{start}{end}text`, timed in *frames*, `|` between lines.
+
+    The first line, `{1}{1}<fps>`, is the convention that says what a frame
+    is; without it a reader has to guess the rate, and a guess of 23.976
+    against a 25 fps video drifts by four per cent. It is the video's rate,
+    because that is what the frames are counted in.
+    """
+    rate = _frame_rate(fps)
+    out = [f"{{1}}{{1}}{rate:.3f}"]
+    for start, end, text in cues(duration, script, lang, label, forced=forced):
+        out.append(f"{{{int(round(start * rate))}}}{{{int(round(end * rate))}}}"
+                   + text.replace("\n", "|"))
+    return "\n".join(out) + "\n"
+
+
+WRITERS = {"subrip": srt, "srt": srt, "webvtt": vtt, "vtt": vtt, "ass": ass,
+           "ssa": ssa, "sami": sami}
+
+_EXTENSIONS = {"srt": "srt", "subrip": "srt", "webvtt": "vtt", "vtt": "vtt",
+               "ass": "ass", "ssa": "ssa", "sami": "smi", "microdvd": "sub"}
+
+
+def extension(codec: str) -> str:
+    """The sidecar extension a text codec is written with."""
+    return _EXTENSIONS.get(codec, "srt")
 
 
 def render(codec: str, duration: int, script: str, lang: str, label: str,
-           *, forced: bool = False) -> tuple[str, str]:
+           *, forced: bool = False, fps: str = "24") -> tuple[str, str]:
     """Return (text, extension) for a subtitle track.
 
     Bitmap codecs (dvdsub, dvbsub, xsub) have no text form — they are produced
     by transcoding an SRT through ffmpeg, so this still hands back SubRip and
-    `generate.py` does the conversion.
+    `generate.py` does the conversion. `fps` is only read by MicroDVD, the one
+    format timed in frames.
     """
     if codec in ("dvdsub", "dvbsub", "xsub", "mov_text"):
         return srt(duration, script, lang, label, forced=forced), "srt"
+    if codec == "microdvd":
+        return (microdvd(duration, script, lang, label, forced=forced,
+                         fps=fps), "sub")
     writer = WRITERS.get(codec, srt)
-    ext = {"srt": "srt", "subrip": "srt", "webvtt": "vtt", "vtt": "vtt",
-           "ass": "ass"}.get(codec, "srt")
-    return writer(duration, script, lang, label, forced=forced), ext
+    return writer(duration, script, lang, label, forced=forced), extension(codec)

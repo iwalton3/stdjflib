@@ -6,9 +6,11 @@ garbage. The round trips through a decoder written in the test are the ones
 that would catch that.
 """
 
+import os
 import unittest
 
-from stdjflib import pgs, subs, vobsub
+from stdjflib import generate, pgs, recipes, subs, vobsub
+from stdjflib.recipes import Sub
 
 
 class TestCues(unittest.TestCase):
@@ -76,6 +78,236 @@ class TestFormats(unittest.TestCase):
             text, ext = subs.render(codec, 20, "latin", "eng", "EN")
             self.assertEqual(ext, "srt")
             self.assertIn(" --> ", text)
+
+
+class TestTextFormats(unittest.TestCase):
+    def test_ssa_is_v4_not_v4_plus(self):
+        """Each of these is a way the file could be mistaken for ASS."""
+        text = subs.ssa(30, "latin", "eng", "EN")
+        self.assertIn("ScriptType: v4.00\n", text)
+        self.assertIn("[V4 Styles]", text)
+        self.assertNotIn("[V4+ Styles]", text)
+        self.assertIn("Format: Marked,", text)
+        self.assertIn("Dialogue: Marked=0,0:00:01.00,", text)
+        self.assertNotIn("&H", text, "SSA colours are decimal, not &H hex")
+
+    def test_ssa_top_cue_uses_legacy_alignment_six(self):
+        """6 is top centre in SSA and middle right in ASS: where the cue
+        lands is the observable."""
+        text = subs.ssa(30, "latin", "eng", "EN")
+        styles = {}
+        for line in text.splitlines():
+            if line.startswith("Format:") and not styles:
+                fields = [f.strip() for f in line[7:].split(",")]
+            elif line.startswith("Style:"):
+                values = [v.strip() for v in line[6:].split(",")]
+                styles[values[0]] = dict(zip(fields, values))
+        self.assertEqual(styles["Top"]["Alignment"], "6")
+        self.assertEqual(styles["Default"]["Alignment"], "2")
+        top = [ln for ln in text.splitlines() if ",Top," in ln]
+        self.assertEqual(len(top), 1)
+        self.assertIn("(top centre)", top[0])
+
+    def test_sami_clears_each_cue_and_escapes_markup(self):
+        text = subs.sami(30, "latin", "eng", "a < b & c")
+        self.assertTrue(text.startswith("<SAMI>"))
+        syncs = [ln for ln in text.splitlines() if ln.startswith("<SYNC")]
+        cues = subs.cues(30, "latin", "eng", "x")
+        self.assertEqual(len(syncs), 2 * len(cues))
+        self.assertEqual(sum("&nbsp;" in ln for ln in syncs), len(cues))
+        self.assertIn("a &lt; b &amp; c", text)
+        self.assertIn("<br>", text, "a two-line cue breaks with <br>")
+
+    def test_microdvd_counts_frames_at_the_video_rate(self):
+        at24 = subs.microdvd(30, "latin", "eng", "EN", fps="24").splitlines()
+        at25 = subs.microdvd(30, "latin", "eng", "EN", fps="25").splitlines()
+        self.assertEqual(at24[0], "{1}{1}24.000")
+        self.assertEqual(at25[0], "{1}{1}25.000")
+        # The first cue starts one second in: frame 24 at 24 fps, 25 at 25.
+        self.assertTrue(at24[1].startswith("{24}{"))
+        self.assertTrue(at25[1].startswith("{25}{"))
+        self.assertIn("|", "".join(at24), "line breaks are pipes")
+        ntsc = subs.microdvd(30, "latin", "eng", "EN", fps="24000/1001")
+        self.assertTrue(ntsc.startswith("{1}{1}23.976\n"))
+
+    def test_extensions(self):
+        for codec, ext in (("ssa", "ssa"), ("sami", "smi"), ("microdvd", "sub"),
+                           ("subrip", "srt"), ("webvtt", "vtt"), ("ass", "ass")):
+            with self.subTest(codec):
+                self.assertEqual(subs.render(codec, 20, "latin", "eng", "x")[1],
+                                 ext)
+
+
+# --------------------------------------------------------------------------
+# ExternalPathParser, restated
+# --------------------------------------------------------------------------
+
+# The slice of `LocalizationManager.FindLanguageInfo` these fixtures reach:
+# every spelling it accepts -- display name, two-letter code, either
+# three-letter code -- mapped to what `GetLanguageCode` returns. Restated by
+# hand from `iso6392.txt`, which also confirms that `sdh`, `cc`, `Commentary`
+# and `Enforced Silence` are *not* languages.
+_LANGUAGES = {
+    "eng": "eng", "en": "eng", "english": "eng",
+    "hin": "hin", "hi": "hin", "hindi": "hin",
+    "fra": "fra", "fre": "fra", "fr": "fra", "french": "fra",
+    "deu": "deu", "ger": "deu", "de": "deu", "german": "deu",
+}
+
+
+def parse_flags(extra: str) -> tuple:
+    """`ExternalPathParser.ParseFile`, restated rather than imported.
+
+    Returns ``(language, forced, default, hearing_impaired, title)`` for the
+    part of a sidecar name between the video's stem and the extension, with
+    its leading `.`. The order of the branches is the whole point: Contains
+    for default and forced, *then* language, *then* the Hindi special case,
+    *then* Equals for the hearing-impaired spellings, else title.
+    """
+    language = None
+    forced = default = hearing_impaired = False
+    title = ""
+    rest = extra
+    while rest:
+        cut = rest.rfind(".")
+        if cut == -1:
+            break
+        token = rest[cut + 1:]
+        low = token.lower()
+        if "default" in low:
+            default = True
+        elif "forced" in low or "foreign" in low:
+            forced = True
+        elif low in _LANGUAGES and language is None:
+            language = _LANGUAGES[low]
+        elif low in _LANGUAGES and language == "hin":
+            hearing_impaired = True
+            language = _LANGUAGES[low]
+        elif low in ("cc", "hi", "sdh"):
+            hearing_impaired = True
+        else:
+            title = rest[cut:] + title
+        rest = rest[:cut]
+    return language, forced, default, hearing_impaired, (title[1:] or None)
+
+
+def extra_string(filename: str, video_stem: str) -> str | None:
+    """What `MediaInfoResolver.GetExternalFiles` hands the parser: the name
+    without its extension, minus the video's stem, provided a `.` follows."""
+    stem = os.path.splitext(filename)[0]
+    if not stem.lower().startswith(video_stem.lower()):
+        return None
+    rest = stem[len(video_stem):]
+    return rest if rest == "" or rest.startswith(".") else None
+
+
+class TestFlagParser(unittest.TestCase):
+    """The restatement itself, against the branches it claims to have."""
+
+    def test_hindi_alone_is_hindi(self):
+        self.assertEqual(parse_flags(".hi"), ("hin", False, False, False, None))
+
+    def test_hindi_then_a_language_becomes_the_flag(self):
+        self.assertEqual(parse_flags(".eng.hi")[:4], ("eng", False, False, True))
+        self.assertEqual(parse_flags(".eng.hin")[:4],
+                         ("eng", False, False, True))
+
+    def test_a_second_language_is_a_title(self):
+        self.assertEqual(parse_flags(".hin.eng"),
+                         ("eng", False, False, False, "hin"))
+        self.assertEqual(parse_flags(".fra.eng"),
+                         ("eng", False, False, False, "fra"))
+
+    def test_contains_versus_equals(self):
+        self.assertTrue(parse_flags(".eng.unforced")[1])
+        self.assertTrue(parse_flags(".eng.defaulted")[2])
+        self.assertFalse(parse_flags(".eng.sdhx")[3])
+        self.assertEqual(parse_flags(".eng.sdhx")[4], "sdhx")
+
+    def test_case_is_ignored(self):
+        self.assertEqual(parse_flags(".ENG.SDH.Forced"),
+                         ("eng", True, False, True, None))
+
+    def test_title_keeps_its_order_and_dots(self):
+        self.assertEqual(parse_flags(".eng.Directors.Cut")[4], "Directors.Cut")
+
+    def test_no_extra_string(self):
+        self.assertEqual(parse_flags(""), (None, False, False, False, None))
+
+
+class TestSubtitleFlagFixture(unittest.TestCase):
+    """`s-flags`: every row of `recipes.SUBTITLE_FLAG_CASES` is what the
+    parser makes of it, and the files on disk spell exactly those tokens."""
+
+    def setUp(self):
+        self.rec = {r.key: r for r in recipes.all_recipes()}["s-flags"]
+
+    def test_every_row_is_what_the_parser_reads(self):
+        for tokens, lang, forced, default, hi, title, _why in \
+                recipes.SUBTITLE_FLAG_CASES:
+            with self.subTest(tokens=tokens):
+                self.assertEqual(parse_flags("." + ".".join(tokens)),
+                                 (lang, forced, default, hi, title))
+
+    def test_the_written_names_round_trip(self):
+        """From a real filename, through the resolver's prefix rule."""
+        stem = "Subtitle Flags (2020)"
+        external = [s for s in self.rec.subs if s.external]
+        self.assertEqual(len(external), len(recipes.SUBTITLE_FLAG_CASES))
+        for s, row in zip(external, recipes.SUBTITLE_FLAG_CASES):
+            name = generate.sidecar_name(stem, s, "srt")
+            with self.subTest(name):
+                self.assertEqual(name, stem + "." + ".".join(row[0]) + ".srt")
+                self.assertEqual(parse_flags(extra_string(name, stem)),
+                                 tuple(row[1:6]))
+
+    def test_names_are_distinct(self):
+        names = [generate.sidecar_name("x", s, "srt")
+                 for s in self.rec.subs if s.external]
+        self.assertEqual(len(names), len(set(n.lower() for n in names)))
+
+    def test_the_table_covers_what_it_is_for(self):
+        """Every spelling of every flag, and each trap, at least once."""
+        tokens = [t.lower() for row in recipes.SUBTITLE_FLAG_CASES
+                  for t in row[0]]
+        for spelling in ("cc", "hi", "sdh", "forced", "foreign", "default"):
+            self.assertIn(spelling, tokens)
+        rows = {row[0]: row for row in recipes.SUBTITLE_FLAG_CASES}
+        self.assertEqual(rows[("hi",)][1], "hin", "the Hindi collision")
+        self.assertFalse(rows[("hi",)][4])
+        trap = [row for row in recipes.SUBTITLE_FLAG_CASES
+                if any("forced" in t.lower() and t.lower() != "forced"
+                       for t in row[0])]
+        self.assertTrue(trap, "the Contains trap")
+        self.assertTrue(all(row[2] and row[5] is None for row in trap))
+        self.assertTrue(any(row[5] for row in recipes.SUBTITLE_FLAG_CASES),
+                        "a surviving title")
+
+    def test_the_embedded_track_carries_the_disposition(self):
+        embedded = [s for s in self.rec.subs if not s.external]
+        self.assertEqual(len(embedded), 1)
+        self.assertTrue(embedded[0].hearing_impaired)
+        self.assertIn("hearing_impaired",
+                      generate.mks_command([(embedded[0], "/w/s.srt")],
+                                           "/x/o.mks"))
+
+    def test_derived_hearing_impaired_is_spelled_sdh(self):
+        """`hi` would be the obvious spelling, and after a recognised
+        language it does come out right -- but only through the Hindi special
+        case. After a code the server does not know, `.xyz.hi` is a Hindi
+        track titled `xyz`. `sdh` reaches the flag list whatever precedes it."""
+        for lang in ("eng", "hin", "fra"):
+            s = Sub(lang=lang, external=True, hearing_impaired=True,
+                    forced=True)
+            name = generate.sidecar_name("v", s, "srt")
+            with self.subTest(lang):
+                self.assertEqual(name, f"v.{lang}.sdh.forced.srt")
+                self.assertEqual(parse_flags(extra_string(name, "v"))[:4],
+                                 (lang, True, False, True))
+        self.assertEqual(parse_flags(".xyz.hi"),
+                         ("hin", False, False, False, "xyz"))
+        self.assertEqual(parse_flags(".xyz.sdh"),
+                         (None, False, False, True, "xyz"))
 
 
 class TestVobsubRLE(unittest.TestCase):

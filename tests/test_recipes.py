@@ -79,7 +79,9 @@ class TestMatrix(unittest.TestCase):
                          # transcode for.
                          "s-pgs", "s-pgs-external", "s-mks-text", "s-mks-pgs",
                          "s-mks-vobsub", "s-mks-multi", "x-external-audio",
-                         "x-external-audio-default"):
+                         "x-external-audio-default",
+                         # Filename flags and the last text formats.
+                         "s-flags", "s-text-formats"):
             self.assertIn(required, keys)
 
         groups = {r.group for r in recipes.all_recipes()}
@@ -87,6 +89,26 @@ class TestMatrix(unittest.TestCase):
                          "Subtitles", "HDR and Colour", "Frame Rates",
                          "Scan Types", "Aspect Ratios", "Structure"):
             self.assertIn(required, groups)
+
+    def test_sidecar_only_formats_are_sidecars(self):
+        """ffmpeg cannot encode SAMI or MicroDVD, and SSA in Matroska is ASS:
+        muxed in, the first two fail the build and the third is a duplicate."""
+        for r in recipes.all_recipes():
+            for s in r.subs:
+                if s.codec in generate.SIDECAR_ONLY_SUBS:
+                    with self.subTest(r.key, codec=s.codec):
+                        self.assertTrue(s.external)
+                        self.assertFalse(s.mks)
+
+    def test_tokens_are_only_for_native_sidecars(self):
+        """`.mks` sidecars are named by `_mks_name` and embedded tracks not at
+        all, so tokens anywhere else would be read by nobody."""
+        for r in recipes.all_recipes():
+            for s in r.subs:
+                if s.tokens:
+                    with self.subTest(r.key):
+                        self.assertTrue(s.external and not s.mks)
+                        self.assertNotIn(s.codec, generate.BITMAP_SUBS)
 
     def test_bitmap_subtitle_cases_exist(self):
         """ffmpeg cannot make these, so losing them loses the burn-in path."""

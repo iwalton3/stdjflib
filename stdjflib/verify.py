@@ -109,15 +109,31 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
     if len(subs) != len(embedded):
         issues.append(f"{rec.key}: {len(subs)} subtitle tracks, "
                       f"expected {len(embedded)}")
+    elif rec.container == "mkv":
+        # Matroska stores all three flags per track and gives them back; MP4
+        # and TS do not round-trip them, so elsewhere there is nothing to read.
+        for i, (want, got) in enumerate(zip(embedded, subs)):
+            disposition = got.get("disposition", {})
+            for flag, wanted in (("default", want.default),
+                                 ("forced", want.forced),
+                                 ("hearing_impaired", want.hearing_impaired)):
+                if bool(disposition.get(flag)) != wanted:
+                    issues.append(f"{rec.key}: subtitle {i} {flag} is "
+                                  f"{bool(disposition.get(flag))}, expected "
+                                  f"{wanted}")
 
     if rec.chapters and len(data.get("chapters", [])) != rec.chapters:
         issues.append(f"{rec.key}: {len(data.get('chapters', []))} chapters, "
                       f"expected {rec.chapters}")
 
-    for side, kind, want_codecs in sidecar_expectations(rec, path):
+    expected = sidecar_expectations(rec, path)
+    issues += _stray_sidecars(rec, path, {side for side, _k, _c in expected})
+    for side, kind, want_codecs in expected:
         name = os.path.basename(side)
         if not os.path.exists(side):
             issues.append(f"{rec.key}: sidecar {name} missing")
+            continue
+        if want_codecs is None:
             continue
         got = [s.get("codec_name")
                for s in ff.probe(side, cfg.ffprobe).get("streams", [])
@@ -127,6 +143,33 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
                           f"expected {list(want_codecs)}")
 
     return issues
+
+
+def _stray_sidecars(rec, path: str, expected: set[str]) -> list[str]:
+    """Subtitle files beside the video that the recipe does not name.
+
+    The server attaches every file whose name starts with the video's stem
+    and a `.` and whose extension is a subtitle one, so a leftover from an
+    earlier build -- a sidecar since renamed, say -- is one more stream on
+    the item. Where the filename is the fixture, as in `s-flags`, that is a
+    row the table does not have.
+    """
+    from .generate import SUBTITLE_EXTENSIONS
+
+    folder = os.path.dirname(path)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    out = []
+    for name in sorted(names):
+        if (name.lower().startswith(stem.lower() + ".")
+                and os.path.splitext(name)[1].lower() in SUBTITLE_EXTENSIONS
+                and os.path.join(folder, name) not in expected):
+            out.append(f"{rec.key}: sidecar {name} is not one the recipe "
+                       f"writes, and the server would read it as a stream")
+    return out
 
 
 def _artwork_kind(name: str) -> str | None:
