@@ -988,19 +988,26 @@ hypothetical: the first real run lost Sintel at exactly that point. The check
 plus resume plus `attempts=5` is the whole mechanism — keep all three. Do not
 "simplify" it by trusting `urlopen` to raise.
 
-**Rotation, VFR and the VOB playlist are read from source, not yet measured.**
-`ProbeResultNormalizer` copies ffprobe's `rotation` into
-`MediaStream.Rotation` and nothing else from the matrix, so `o-mirror` should
-come back `Rotation -180`, indistinguishable from `o-rot180`. Frame-rate
-conditions use `ReferenceFrameRate`, which is `AverageFrameRate` when under
-1000 — about 37.9 for `f-vfr-mp4`, and 24 for the MKV. HEVC has no
-`bits_per_raw_sample` and the pixel-format fallback table names only 4:2:0
-and 4:4:4, so `p-hevc-422-10` should have `BitDepth` null, which passes any
-non-required `VideoBitDepth` condition. And `GetPrimaryPlaylistVobFiles`
-groups VOBs by `RightPart('_')`, the text after the *last* underscore — the
-segment number, not the title set — so `DVD Folder Rip` should play
-`VTS_01_1` + `VTS_02_1` (16 s) instead of title 1's two segments (20 s). No
-IFO is read anywhere. `docs/COVERAGE_GAPS.md` §24-§27 lists what to measure.
+**The server keeps one rotation angle, one frame rate and no colour range,
+and plays the wrong VOBs — all measured on master `4ed6ac128a`.**
+`ProbeResultNormalizer` copies ffprobe's `rotation` into `MediaStream.Rotation`
+and nothing else of the display matrix, so `o-mirror` comes back `Rotation
+-180`, indistinguishable from `o-rot180`, and 270 comes back -90. An
+unrotated file's `Rotation` is **null**, not 0, so a `VideoRotation`
+condition marked `IsRequired` refuses every file in the library. Frame-rate
+conditions use `ReferenceFrameRate`, which is the average: 37.9 for
+`f-vfr-mp4`, 24 for the MKV, which hides its VFR entirely. `p-hevc-422-10`
+has `BitDepth` null (HEVC has no `bits_per_raw_sample` and the pixel-format
+fallback names only 4:2:0 and 4:4:4), and a non-required `VideoBitDepth ≤ 8`
+direct-plays it. `ColorRange` is set by the normalizer and never stored —
+`MediaStreamRepository` has no column — so it is null on every stream, and
+full range and monochrome are visible only as `PixelFormat` `yuvj420p`. And
+`GetPrimaryPlaylistVobFiles` groups VOBs by `RightPart('_')`, the text after
+the *last* underscore — the segment number, not the title set — so `DVD
+Folder Rip` comes back 16.03 s and its transcode concatenates `VTS_01_1` +
+`VTS_02_1` instead of title 1's two segments; no IFO is read anywhere, and a
+DVD folder never direct-plays. `docs/COVERAGE_GAPS.md` §24-§27 has the
+tables.
 
 ## Jellyfin server gotchas
 

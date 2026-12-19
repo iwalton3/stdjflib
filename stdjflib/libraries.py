@@ -172,13 +172,13 @@ def build_dvd_folder(root: str, cfg) -> list[dict]:
             key="dvd-folder", title=recipes.DVD_TITLE, year=YEAR,
             plot=("A DVD folder rip with no IFO files, which the server never "
                   "reads. Title 1 is two 10-second segments; title 2 is a "
-                  "6-second bonus. Read from source, not yet measured: the "
-                  "server's playlist rule groups VOBs by the text after the "
-                  "last underscore — the segment number — so it plays "
-                  "VTS_01_1 then VTS_02_1 (16 s, the second labelled 'Title "
-                  "2') where a disc player plays VTS_01_1 then VTS_01_2 "
-                  "(20 s). The menus, VIDEO_TS.VOB and VTS_01_0.VOB, must "
-                  "never play."),
+                  "6-second bonus. The server's playlist rule groups VOBs by "
+                  "the text after the last underscore — the segment number — "
+                  "so it plays VTS_01_1 then VTS_02_1 (16 s, the second "
+                  "labelled 'Title 2') where a disc player plays VTS_01_1 "
+                  "then VTS_01_2 (20 s); measured, the runtime is 16 s and "
+                  "the transcode concatenates exactly those two. The menus, "
+                  "VIDEO_TS.VOB and VTS_01_0.VOB, must never play."),
             runtime_minutes=1, tags=["stdjflib", "generated", "DVD"],
         )
         artwork.folder_images(folder, "dvd-folder", recipes.DVD_TITLE, cfg,
