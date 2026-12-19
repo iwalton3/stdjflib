@@ -311,6 +311,54 @@ class TestDvdFolder(unittest.TestCase):
             self.assertEqual(BY_KEY[key].library, "DVD Folder")
 
 
+class TestDvdBigTitle(unittest.TestCase):
+    """The 900 MiB branch, which the first rip's small files never reach."""
+
+    def sizes(self, big: int) -> dict[str, int]:
+        return {name: (big if key == "dvdbig-vts01-2" else 1)
+                for key, (name, _) in recipes.DVD_BIG_FILES.items()}
+
+    def seconds(self, names) -> int:
+        by_name = {name: recipes.DVD_BIG_SECONDS[key]
+                   for key, (name, _) in recipes.DVD_BIG_FILES.items()}
+        return sum(by_name[n] for n in names)
+
+    def test_the_big_file_picks_segment_two(self):
+        played = server_vob_playlist(self.sizes(recipes.DVD_BIG_BYTES))
+        self.assertEqual(played, ["VTS_01_2.VOB", "VTS_02_2.VOB"])
+
+    def test_one_byte_short_falls_back(self):
+        played = server_vob_playlist(self.sizes(recipes.DVD_BIG_BYTES - 1))
+        self.assertEqual(played, ["VTS_01_1.VOB", "VTS_02_1.VOB"])
+
+    def test_three_answers_three_runtimes(self):
+        big = server_vob_playlist(self.sizes(recipes.DVD_BIG_BYTES))
+        fallback = server_vob_playlist(self.sizes(1))
+        title_one = ["VTS_01_1.VOB", "VTS_01_2.VOB"]
+        runtimes = {self.seconds(big), self.seconds(fallback),
+                    self.seconds(title_one)}
+        self.assertEqual(len(runtimes), 3)
+
+    def test_only_the_big_file_claims_a_size(self):
+        for key in recipes.DVD_BIG_FILES:
+            rec = BY_KEY[key]
+            self.assertEqual(rec.min_bytes,
+                             recipes.DVD_BIG_BYTES if key == "dvdbig-vts01-2"
+                             else 0, key)
+            self.assertEqual(rec.library, "DVD Big Title")
+            self.assertEqual(rec.tier, "standard")
+
+    def test_the_rate_fits_the_size_and_a_vob(self):
+        # Video and audio at their nominal rates; the muxer adds a little,
+        # measured at about 1 %. A VOB holds at most 1 GiB.
+        rec = BY_KEY["dvdbig-vts01-2"]
+        kbps = int(rec.video.bitrate.rstrip("k")) + int(
+            rec.audios[0].bitrate.rstrip("k"))
+        nominal = kbps * 1000 // 8 * rec.duration
+        self.assertGreater(nominal, recipes.DVD_BIG_BYTES * 1.02)
+        self.assertLess(nominal * 1.05, 1024 ** 3)
+
+
 class TestContainers(unittest.TestCase):
     def test_new_extensions_have_their_muxers(self):
         for ext, muxer in (("vob", "vob"), ("mpg", "mpeg"), ("m4v", "ipod"),

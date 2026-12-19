@@ -15,7 +15,7 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (562 tests,
+Run the tests with `python3 -m unittest discover -s tests -t .` (567 tests,
 well under a second, no ffmpeg). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
@@ -1008,6 +1008,18 @@ Folder Rip` comes back 16.03 s and its transcode concatenates `VTS_01_1` +
 `VTS_02_1` instead of title 1's two segments; no IFO is read anywhere, and a
 DVD folder never direct-plays. `docs/COVERAGE_GAPS.md` §24-§27 has the
 tables.
+
+**`DVD Big Title Rip` is the 900 MiB branch, and its size is the fixture.**
+A VOB of at least `900 * 1024 * 1024` bytes makes its segment number the
+group, so `VTS_01_2` — 931.9 MiB, the only big file — pulls in `VTS_02_2` and
+leaves out `VTS_01_1`: measured, 844.02 s and a concat list of exactly those
+two. The big file is segment **2** on purpose: on a real disc it is segment
+1, and then this branch and the fallback return the same playlist and
+nothing tells them apart. Do not shrink it — one byte under and the server
+takes the other branch, which is why `Recipe.min_bytes` exists and `verify`
+checks it — and do not "save space" with padding or a sparse file: the bytes
+are real constant-rate MPEG-2, so the runtime and the size agree. Standard
+tier only, because a gigabyte is not what minimal promises.
 
 ## Jellyfin server gotchas
 

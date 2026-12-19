@@ -948,10 +948,11 @@ every title set's first segment. `Test Media/DVD Folder Rip (2020)/VIDEO_TS/`
 is shaped to expose it: `VTS_01_1` and `VTS_01_2` (10 s each, the main
 title), `VTS_02_1` (6 s, a bonus), and two menus that must never play, each
 labelled on screen. A disc player plays 20 s of title 1; the server plays
-16 s, the second half of it labelled "Title 2" (measured below). On a real
-disc the big-title branch has the same shape: it collects every title's
-segments whose *numbers* match those of the VOBs over 900 MB. That branch is
-read from source only — measuring it needs a VOB over 900 MB. The NFO is
+16 s, the second half of it labelled "Title 2" (measured below). The
+other branch — any VOB of at least 900 MiB, compared as `900 * 1024 * 1024`
+bytes against the file's length — has the same shape: it collects every
+title's segments whose *numbers* match those of the big VOBs. It has its own
+fixture, below. The NFO is
 `VIDEO_TS/VIDEO_TS.nfo`, the first path `MovieNfoSaver` checks for a DVD.
 `test_video_streams.py` restates the rule and asserts the fixture still
 separates the two answers.
@@ -977,6 +978,35 @@ duration 6.016
 ffmpeg reported `Duration: 00:00:16.03` and exited 0. `VTS_01_2.VOB` was
 never opened and neither menu was in the list — the source reading was right
 in every part.
+
+**The 900 MiB branch.** `Test Media/DVD Big Title Rip (2020)/VIDEO_TS/`,
+standard tier. On a real disc the big VOB is almost always segment 1, since
+authoring splits a title at 1 GiB, and then this branch returns the same
+playlist as the fallback — nothing observable says which one ran. So the one
+big file here is title 1's **second** segment: `VTS_01_1` (30 s),
+`VTS_01_2` (840 s of constant-rate MPEG-2 at 9 Mb/s, 977,117,184 bytes =
+931.9 MiB, real content rather than padding or a sparse file), `VTS_02_1`
+(6 s) and `VTS_02_2` (4 s). The three answers have three runtimes: a disc
+player plays title 1, 870 s; the fallback would play `VTS_01_1` +
+`VTS_02_1`, 36 s; the big-title branch picks group `2` and plays `VTS_01_2`
++ `VTS_02_2`, 844 s. `verify` checks the size as well as the probe, because
+one byte short and the server takes the other branch;
+`test_video_streams.py` restates the threshold on both sides of it.
+
+**Measured** on the same build, against a library holding only the two
+rips: `RunTimeTicks` **844.02 s**, and the HLS transcode's concat list is
+
+```
+file '…/VIDEO_TS/VTS_01_2.VOB'
+duration 840.011167
+file '…/VIDEO_TS/VTS_02_2.VOB'
+duration 4.009334
+```
+
+— 281 segments, 844.02 s of playlist. Title 1's first 30 s and the whole of
+title 2's first segment never play, and title 2's tail plays as the end of
+the film: the grouping-by-segment bug, through the branch the 16 s fixture
+cannot reach.
 
 The loose containers: `c-vob` `Container` `mpeg`, mpeg2video 720x480
 (`IsAnamorphic` true, 4:3) + ac3 + a `DVDSUB` subtitle; `c-mpg` `mpeg`,

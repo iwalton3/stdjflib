@@ -141,47 +141,75 @@ def build_test_media(root: str, cfg) -> list[dict]:
     return made + build_dvd_folder(root, cfg)
 
 
+DVD_PLOTS = {
+    recipes.DVD_TITLE: (
+        "A DVD folder rip with no IFO files, which the server never "
+        "reads. Title 1 is two 10-second segments; title 2 is a "
+        "6-second bonus. The server's playlist rule groups VOBs by "
+        "the text after the last underscore — the segment number — "
+        "so it plays VTS_01_1 then VTS_02_1 (16 s, the second "
+        "labelled 'Title 2') where a disc player plays VTS_01_1 "
+        "then VTS_01_2 (20 s); measured, the runtime is 16 s and "
+        "the transcode concatenates exactly those two. The menus, "
+        "VIDEO_TS.VOB and VTS_01_0.VOB, must never play."),
+    recipes.DVD_BIG_TITLE: (
+        "A DVD folder rip whose one large VOB — over 900 MiB — is title "
+        "1's second segment. A VOB that large makes its segment number a "
+        "'big title', and the server plays every VOB with that number: "
+        "VTS_01_2 then VTS_02_2, 844 s. A disc player plays title 1, "
+        "VTS_01_1 then VTS_01_2, 870 s; the rule used when nothing is that "
+        "large would play VTS_01_1 then VTS_02_1, 36 s. The runtime says "
+        "which rule ran."),
+}
+
+
 def build_dvd_folder(root: str, cfg) -> list[dict]:
-    """A `VIDEO_TS` folder rip: five VOBs, no IFO, one movie.
+    """The `VIDEO_TS` folder rips: VOBs, no IFO, one movie each.
 
     No IFO because the server reads none: `IsDvdDirectory` wants a folder
     called VIDEO_TS holding a `.vob`, and `GetPrimaryPlaylistVobFiles` picks
-    what plays from the filenames alone. `recipes.DVD_FILES` says what each
-    file is and what that rule does with it.
+    what plays from the filenames alone — and, past 900 MiB, from their
+    sizes. `recipes.DVD_FILES` and `recipes.DVD_BIG_FILES` say what each file
+    is and what that rule does with it; `DVD_PLOTS` is one per rip.
     """
-    folder = os.path.join(root, f"{recipes.DVD_TITLE} ({YEAR})")
+    made = []
+    for title, files, library, key in (
+            (recipes.DVD_TITLE, recipes.DVD_FILES, "DVD Folder",
+             "dvd-folder"),
+            (recipes.DVD_BIG_TITLE, recipes.DVD_BIG_FILES, "DVD Big Title",
+             "dvd-big-title")):
+        made += _dvd_rip(root, cfg, title, files, library, key)
+    return made
+
+
+def _dvd_rip(root: str, cfg, title: str, files: dict, library: str,
+             key: str) -> list[dict]:
+    folder = os.path.join(root, f"{title} ({YEAR})")
     video_ts = os.path.join(folder, "VIDEO_TS")
-    wanted = [r for r in recipes.for_tier(cfg.tier) if r.library == "DVD Folder"]
+    wanted = [r for r in recipes.for_tier(cfg.tier) if r.library == library]
 
     def task(rec):
         def run():
-            name, _what = recipes.DVD_FILES[rec.key]
+            name, _what = files[rec.key]
             media = os.path.join(video_ts, name)
             if not _emit(rec, media, cfg):
                 return None
             return {"library": "Test Media", "key": rec.key, "path": media,
-                    "group": recipes.DVD_TITLE}
+                    "group": title}
         return run
 
     made = [item for item in _run_all([task(r) for r in wanted], cfg) if item]
     if made and not cfg.dry_run:
         # VIDEO_TS/VIDEO_TS.nfo is the first place `MovieNfoSaver` looks for
         # a DVD, ahead of movie.nfo.
+        seconds = sum(r.duration for r in wanted)
         nfo.movie(
             os.path.join(video_ts, "VIDEO_TS.nfo"),
-            key="dvd-folder", title=recipes.DVD_TITLE, year=YEAR,
-            plot=("A DVD folder rip with no IFO files, which the server never "
-                  "reads. Title 1 is two 10-second segments; title 2 is a "
-                  "6-second bonus. The server's playlist rule groups VOBs by "
-                  "the text after the last underscore — the segment number — "
-                  "so it plays VTS_01_1 then VTS_02_1 (16 s, the second "
-                  "labelled 'Title 2') where a disc player plays VTS_01_1 "
-                  "then VTS_01_2 (20 s); measured, the runtime is 16 s and "
-                  "the transcode concatenates exactly those two. The menus, "
-                  "VIDEO_TS.VOB and VTS_01_0.VOB, must never play."),
-            runtime_minutes=1, tags=["stdjflib", "generated", "DVD"],
+            key=key, title=title, year=YEAR, plot=DVD_PLOTS[title],
+            runtime_minutes=max(1, seconds // 60),
+            tags=["stdjflib", "generated", "DVD"],
         )
-        artwork.folder_images(folder, "dvd-folder", recipes.DVD_TITLE, cfg,
+        artwork.folder_images(folder, key, title, cfg,
                               kinds=("poster",), subtitle="VIDEO_TS")
     return made
 

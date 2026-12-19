@@ -54,6 +54,11 @@ def _check_recipe(rec, path: str, cfg) -> list[str]:
 
     if not os.path.exists(path):
         return [f"{rec.key}: missing ({path})"]
+    # A size is a claim the probe cannot see, and for these the size is the
+    # fixture: one byte short and the server takes a different branch.
+    if rec.min_bytes and os.path.getsize(path) < rec.min_bytes:
+        return [f"{rec.key}: {os.path.getsize(path)} bytes, expected at least "
+                f"{rec.min_bytes}"]
 
     data = ff.probe(path, cfg.ffprobe)
     if not data:

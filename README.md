@@ -130,7 +130,8 @@ Opus 2.0/5.1 · Vorbis · MP3 · MP2 · ALAC · PCM 16/24-bit · mono
 **Containers** MKV · MP4 · MOV · M4V · TS · M2TS · MTS · WebM · AVI · FLV ·
 Ogg · ASF · 3GP · MPEG-PS (`.mpg`) · a loose DVD `.vob` with a VobSub · a
 `VIDEO_TS` folder rip with no IFO files, shaped to show which VOBs the
-server's playlist rule actually picks
+server's playlist rule actually picks, and (standard tier) a second one with
+a 932 MiB VOB that takes the rule's other branch
 
 **Subtitles** SRT, ASS and WebVTT embedded and as sidecars · ASS with styling,
 positioning, karaoke and an attached font · MP4 timed text · **PGS, VobSub
@@ -1208,7 +1209,7 @@ be checked mechanically. A QA library is not worth a copyright argument.
 python3 -m unittest discover -s tests -t .
 ```
 
-562 tests, well under a second, needing no ffmpeg, server or container
+567 tests, well under a second, needing no ffmpeg, server or container
 runtime. They cover the matrix's internal consistency, the licence rules, NFO
 output and determinism, ffmpeg argument assembly, the Books library's naming
 and archive rules, and the VobSub encoder.

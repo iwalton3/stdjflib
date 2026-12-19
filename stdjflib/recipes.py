@@ -167,6 +167,9 @@ class Recipe:
     # by key in `all_recipes()`, and a recipe kept out of that list is a file
     # nothing ever checks.
     library: str = "Test Media"
+    # The file must be at least this many bytes, for a fixture whose subject
+    # is its size. 0 makes no claim.
+    min_bytes: int = 0
     # Global container tags, written through the same FFMETADATA file the
     # chapters go in. Only the audiobooks use them, and they are not
     # decoration: `AudioFileProber` reads an audiobook's `album_artist` as its
@@ -1177,7 +1180,65 @@ def _dvd_folder() -> list[Recipe]:
             audios=(Audio(encoder="ac3", channels=2),),
         )
         for key, (name, what) in DVD_FILES.items()
-    ]
+    ] + _dvd_big_title()
+
+
+# The other branch of the same method. A VOB of at least 900 MiB
+# (`900 * 1024 * 1024`, compared against the file's length) makes its
+# `RightPart('_')` a "big title", and every VOB sharing that text plays —
+# across title sets, exactly like the fallback. On a real disc the big file is
+# almost always segment 1, because DVD authoring splits a title at 1 GiB, and
+# then the branch gives the same answer as the fallback and nothing can tell
+# them apart. So here the big file is title 1's *second* segment: the branch
+# picks group `2`, plays `VTS_01_2` and `VTS_02_2` (844 s), where the fallback
+# would play `VTS_01_1` and `VTS_02_1` (36 s) and a disc player title 1 (870 s).
+# Three different runtimes, so the item's runtime alone says which rule ran.
+#
+# The size is real, not a sparse file or padding: 14 minutes of constant-rate
+# MPEG-2 at DVD's own ceiling comes to about 931 MiB, under the 1 GiB a VOB
+# may hold. Constant rate because the picture is synthetic and would
+# otherwise compress to a fraction of that. Standard tier, because a gigabyte
+# is not what minimal promises.
+
+DVD_BIG_TITLE = "DVD Big Title Rip"
+DVD_BIG_BYTES = 900 * 1024 * 1024
+#: key -> (filename inside VIDEO_TS, what the server does with it)
+DVD_BIG_FILES = {
+    "dvdbig-vts01-1": ("VTS_01_1.VOB", "Title 1, segment 1 of 2: under 900 "
+                                       "MiB, so it belongs to no big title "
+                                       "and the server skips it."),
+    "dvdbig-vts01-2": ("VTS_01_2.VOB", "Title 1, segment 2 of 2: the only VOB "
+                                       "over 900 MiB. Its segment number, 2, "
+                                       "becomes the big title."),
+    "dvdbig-vts02-1": ("VTS_02_1.VOB", "Title 2, segment 1: a bonus feature. "
+                                       "Skipped; it is segment 1."),
+    "dvdbig-vts02-2": ("VTS_02_2.VOB", "Title 2, segment 2: the bonus "
+                                       "continued. Played after title 1's "
+                                       "second segment, because it is also "
+                                       "segment 2."),
+}
+DVD_BIG_SECONDS = {"dvdbig-vts01-1": 30, "dvdbig-vts01-2": 840,
+                   "dvdbig-vts02-1": 6, "dvdbig-vts02-2": 4}
+#: Constant rate at DVD's ceiling, so the size follows from the duration.
+DVD_BIG_RATE = ("-minrate", "9000k", "-maxrate", "9000k", "-bufsize", "1835k")
+
+
+def _dvd_big_title() -> list[Recipe]:
+    out = []
+    for key, (name, what) in DVD_BIG_FILES.items():
+        big = key == "dvdbig-vts01-2"
+        out.append(Recipe(
+            key=key, title=f"{DVD_BIG_TITLE} — {name}", group=DVD_BIG_TITLE,
+            notes=what, container="vob", duration=DVD_BIG_SECONDS[key],
+            library="DVD Big Title", tier="standard",
+            min_bytes=DVD_BIG_BYTES if big else 0,
+            video=Video(encoder="mpeg2video", width=720, height=480,
+                        fps="30000/1001", sar="8:9",
+                        bitrate="9000k" if big else "4000k",
+                        args=DVD_BIG_RATE if big else ()),
+            audios=(Audio(encoder="ac3", channels=2, bitrate="192k"),),
+        ))
+    return out
 
 
 # --------------------------------------------------------------------------
