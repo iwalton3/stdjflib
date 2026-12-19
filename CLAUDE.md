@@ -437,26 +437,33 @@ fixture here can reach it, because every track in `Music/` is under
 "cannot be marked played" means *by playback*: `POST /UserPlayedItems` sets
 `Played` on the 240 s `.m4b` perfectly well.
 
-**Music has five rules of its own, all read from source and none measured
-yet** — `docs/COVERAGE_GAPS.md` §16–§20 has the code and the list of what to
-measure. Until that table is filled in, treat each as a prediction:
+**Music has five rules of its own**, read from source and measured on a
+source build of master `4ed6ac128a` (reports 13.0.0) — `docs/COVERAGE_GAPS.md`
+§16–§20 has the code and the measurements:
 
 - **A `.cue` is always skipped, and a lone one makes an empty album.**
   `AudioResolver.Resolve` returns null for every `.cue` whatever is beside
   it, and nothing else in the server reads a cue sheet or a `CUESHEET` tag,
-  so a one-file rip is one long track. But `.cue` is on
+  so a one-file rip is one long track with no chapters. But `.cue` is on
   `AudioFileExtensions`, which is what `MusicAlbumResolver.ContainsMusic`
   asks — so a folder holding nothing but a cue sheet is a `MusicAlbum` with
-  no tracks, not nothing.
-- **ReplayGain is two upper-case keys, and the album's is first-writer.**
+  no tracks, not nothing, and it survives later scans.
+- **ReplayGain is two upper-case keys, and a scan never reads the album's.**
   `REPLAYGAIN_TRACK_GAIN` and `REPLAYGAIN_ALBUM_GAIN`, looked up
-  case-sensitively; a trailing `dB` is stripped in any case and a value that
-  is not finite is dropped silently. The album gain is copied from a track
-  only while the album has none, so the first track probed decides it.
+  case-sensitively — Vorbis comments and ID3 `TXXX` alike; a trailing `dB`
+  is stripped in either case and a value that is not finite is dropped
+  silently. The album gain is copied from a track only while the album has
+  none, and on a scan it is copied from *none*: after three fresh scans no
+  track had an `AlbumNormalizationGain`. Refreshing a track afterwards sets
+  it — first refreshed wins — in memory only, gone after a restart. So
+  every album gain a client sees comes from `AudioNormalizationTask`.
   **No R128 tag is read at all**, so an Opus file tagged the Opus way has no
   gain. `DtoService` prefers `-18 - LUFS` over the tag, and
   `AudioNormalizationTask` only computes `LUFS` where neither exists, so it
-  fills gaps rather than overwriting tags. The levelled album's gains are
+  fills gaps rather than overwriting tags — and only in a library with
+  `EnableLUFSScan`, which `provision` leaves off, so on a provisioned server
+  the task does nothing. Switched on, its album values reach the API only
+  after a restart. The levelled album's gains are
   arithmetic on the tone's amplitude (`libraries.tone_loudness`), and
   `verify` measures them with `ebur128` rather than trusting the arithmetic.
 - **`ArtistSubfolders` works in one resolver and is dead in the other.**
@@ -464,8 +471,10 @@ measure. Until that table is filled in, treat each as a prediction:
   `albums`, `singles`, `eps`, `live` and so on — that is what makes
   `Artist/albums/X/` an artist rather than making `albums/` one.
   `MusicAlbumResolver`'s matching check compares the *whole parent path*
-  with the bare name and can never be true; `albums/` escapes being an album
-  only because it holds folders and not tracks.
+  with the bare name and can never be true (read from source); `albums/`
+  comes back a plain `Folder` because it holds folders and not tracks. Under
+  a name not on the list, `collected/` becomes a `MusicArtist` that neither
+  `/Artists` nor `/Artists/AlbumArtists` lists — those come from tags.
 - **One subfolder that is not a disc folder splits the whole album.**
   `ContainsMusic` stops at the first music-holding subfolder that fails
   `AlbumParser.IsMultiPart`, so the parent is not an album and every

@@ -1561,8 +1561,11 @@ ALBUMS = [
      ],
      "note": "ReplayGain in ID3v2 TXXX frames, and three tracks that do not "
              "agree on the album's gain. AudioFileProber sets the album's "
-             "NormalizationGain from a track only while the album has none, "
-             "so whichever track is probed first decides it for all three."},
+             "NormalizationGain from a track only while the album has none. "
+             "Measured on 13.0: a scan never sets it at all, so no track has "
+             "an AlbumNormalizationGain; refreshing a track afterwards sets "
+             "it from that track, the first one refreshed wins, and it is "
+             "held in memory only and gone after a restart."},
     {"key": "r128-opus", "artist": "Loudness Lab",
      "album": "R128 Tags Only", "year": 2024, "codec": "libopus",
      "ext": "opus", "art": "folder", "seconds": 10,
@@ -1574,7 +1577,8 @@ ALBUMS = [
      "note": "Opus carrying R128_TRACK_GAIN and R128_ALBUM_GAIN, the Opus "
              "spelling of the same idea, and no REPLAYGAIN_* at all. Nothing "
              "in the server reads an R128 tag, so these come back with no "
-             "gain from their tags."},
+             "gain from their tags (measured) until the normalisation task "
+             "measures them."},
 
     # ---- Sample rate and bit depth ---------------------------------------
     {"key": "hires-16-44", "artist": "Sample Rates",
@@ -1657,7 +1661,8 @@ ALBUMS = [
      "note": "A cue sheet whose audio file is missing. .cue is in the "
              "server's audio extension list, so the folder still counts as "
              "holding music, and MusicAlbumResolver makes it an album with "
-             "no tracks. Read from source, not yet measured."},
+             "no tracks. Measured: a MusicAlbum with no children, which "
+             "survives later scans."},
 
     # ---- Release-type folders under an artist (ArtistSubfolders) ---------
     {"key": "release-albums", "artist": "Release Type Folders",
@@ -1682,8 +1687,9 @@ ALBUMS = [
      "ext": "flac", "tracks": 1, "art": "folder", "seconds": 5,
      "path": "collected/A Collected Album (2024)",
      "note": "The control: the same layout under collected/, which is not in "
-             "ArtistSubfolders. Read from source, the artist folder is then "
-             "a plain folder and collected/ is taken for the artist."},
+             "ArtistSubfolders. Measured: the artist folder is then a plain "
+             "Folder and collected/ a MusicArtist, which appears in neither "
+             "/Artists nor /Artists/AlbumArtists."},
 
     # ---- Disc folders (AlbumStackingPrefixes) ----------------------------
     *[{"key": f"discs-{slug}", "artist": "Disc Folder Spellings",

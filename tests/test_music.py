@@ -231,7 +231,7 @@ class TestReplayGain(MusicCase):
         gains = {self.built.tags(p)["REPLAYGAIN_ALBUM_GAIN"]
                  for p in self.built.tracks("rg-mp3")}
         self.assertGreaterEqual(len(gains), 2,
-                                "first track probed wins; it has to matter")
+                                "first track refreshed wins; it has to matter")
         self.assertTrue(all(replaygain(g) is not None for g in gains))
 
     def test_the_opus_album_carries_only_r128(self):

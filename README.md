@@ -148,7 +148,7 @@ and Opus R128 tags the server never reads · **hi-res** FLAC at 24/96 and
 baseline · WAV, AIFF, WMA, WavPack, Ogg Vorbis, AAC and Matroska audio as
 tracks, plus a `.tta` the server's extension list leaves out · **cue sheets**:
 a one-file rip with a `.cue`, one with the sheet in a tag, and a lone `.cue`
-that from source makes an empty album · **release-type folders**
+that makes an empty album · **release-type folders**
 (`albums/`, `singles/`, `eps/`, `live/`) under an artist, with a control ·
 **every disc-folder prefix** the server stacks on, and two spellings that
 split an album in two. DSD and APE are absent because ffmpeg cannot encode
