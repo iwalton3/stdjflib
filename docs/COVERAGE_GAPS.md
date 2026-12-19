@@ -742,6 +742,184 @@ value survives only where no provider spoke.
 
 ---
 
+# Naming
+
+Raised 2026-12-19 while planning the coverage PRs. Every movie and episode
+in the library named its file the one way Jellyfin parses most reliably
+(`Title (Year)`, `Show - S01E01 - Title`) **and then wrote the same title,
+year, season and episode into its NFO.** So the path parser was not tested
+at all: the NFO answered every question first, exactly the way an EPUB's
+`dc:title` once hid the whole book filename fixture.
+
+Everything in this section was **read from `../jellyfin` source and has not
+yet been measured against a running server.** Each section ends with what to
+measure.
+
+## 21. Only four episode spellings, and the NFO answered for all of them — FIXED
+
+`NamingOptions.EpisodeExpressions` is twenty-six expressions plus ten
+`MultipleEpisodeExpressions`, tried in order with the first success winning.
+The library used `SxxExx`, ` - 003 - `, a date and `S01E01-E02`, and every
+one of those episodes carried `<season>` and `<episode>` in its NFO — which
+`EpisodeNfoParser` reads *after* `FillMissingEpisodeNumbersFromPath` has run,
+so a filename that parsed to nothing would still have been numbered right.
+
+A client sees the result as episode numbers, season grouping and `IndexNumberEnd`
+on double episodes. A parse that fails is silent: an unnumbered episode, or a
+hole in a season.
+
+**What shipped.** Three shows, each with NFOs that carry `lockdata` and no
+numbers (`nfo.PATH_NUMBERED_EPISODE_FIELDS`, and the season's
+`PATH_NUMBERED_SEASON_FIELDS`):
+
+* **`Many Spellings Show`**: one `Season 01`, fourteen files, sixteen
+  episodes. `S01E01`, `1x02`, `S01 E03`, `s1 e4`, `Season 1 Episode 5`,
+  `Episode 6`, `[Group] Show - 07 [1080p]`, `[Group][Show][08][1080p]`,
+  `S01E09E10`, `1x11-1x12`, `.ep13`, `.E14`, `.part.15`, `.pt.16`. Ten
+  different expressions answer them. If all parse, the season is 1–16 with
+  no holes; the two ranges come back with `IndexNumberEnd`. Where the name
+  carries no season, the `Season 01` folder supplies it.
+* **`Folder Spellings Show`**: season folders `S01`, `Season 2` and
+  `season 3`, episodes named `Episode N` so the file says nothing about the
+  season, and `season.nfo` with no number and no name.
+* **`Bracket Anime Show`**: fansub names, `[Fansub Group] Show - 01 [1080p]`
+  and `[Fansub Group][Show][04][1080p][FLAC]`, flat in the series folder.
+  Nothing anywhere gives a season, so by `SeriesMetadataService.
+  CreateSeasonsAsync` these should land in **Season Unknown**: a season with
+  no number, which a client has to be able to draw.
+
+`tests/test_naming.py` restates both expression lists, `EpisodePathParser`'s
+loop and `FillAdditional`, `SeasonPathParser`, the stacking rule and the
+episode version key, and asserts every row of `EPISODE_SPELLINGS`,
+`SEASON_FOLDER_SPELLINGS` and `ANIME_EPISODES` parses to what the row says,
+under two different library roots. `verify` re-reads every one of these NFOs
+and fails if a number or `lockdata` has gone missing or come back.
+
+**Three spellings from the plan did not survive the check:**
+
+* **`Show pt1`** parses to nothing. The part expression is
+  `[\/._ -]p(?:ar)?t[_. -]()([ivx]+|[0-9]+)…`, which wants a delimiter
+  between `pt` and the number. `.pt.16` and `.part.15` are used instead.
+* **A Roman-numeral part** (`.part.ii`) matches that expression and then
+  fails `int.TryParse` on `ii`, so nothing numbers it, despite `[ivx]+` in
+  the pattern.
+* **`pt1`/`pt2` as a pair** would not be two episodes even spelled right.
+  `StackResolver` runs before any episode parsing, and two files called
+  `Show.part.1` and `Show.part.2` are one item with two parts. The show has
+  one `part` and one `pt`, which do not stack because the part types differ.
+
+**Collisions found on the way, and worth knowing:**
+
+* **A title starting with "Episode" turns off a rule.** The `Foo Bar 889`
+  expression opens with `(?![Ee]pisode)`, so `Episode Spellings Show 118`
+  falls through to the optimistic rule (season 1, episode 18) where
+  `Spellings Show 118` is read as episode 118. The show is called
+  `Many Spellings Show` for that reason.
+* **Several expressions see the whole path, not the filename**: the two date
+  rules, `([0-9]+)-([0-9]+)`, the bracket rule (`.*[\\\/]?.*?(\[.*?\])+…`)
+  and the anime rule. A library root containing a bracket or `2020-01-01`
+  can change what an episode parses to. The tests run every row under two
+  roots.
+* **`S01 E03` and `s1 e4` are answered by the Kodi `SxxExx` rule**, not the
+  `Season X Episode Y` one the plan expected. Its separator class
+  `[][ ._-]*` allows a space.
+* **The bracket rule backtracks for about a second** on a bracketed name it
+  does not match (`[Group][Show][08]` style). That is the regex, and .NET's
+  backtracker will pay something similar on a scan.
+
+**Measure:** `IndexNumber`, `IndexNumberEnd`, `ParentIndexNumber` and the
+season each episode lands in, for all three shows; that the anime show's
+season really is Season Unknown; and that the three season folders come
+back as seasons 1, 2 and 3.
+
+## 22. No movie name came from the filename — FIXED
+
+`VideoResolver` takes a movie's name and year from its filename:
+`CleanDateTimes` finds the year and keeps what is before it, then every
+`CleanStrings` expression runs in turn and cuts at the first junk token. All
+of it was hidden: every movie NFO set `<title>` and `<year>`.
+
+**What shipped.** `RELEASE_NAMES` in `libraries.py`, five movies whose NFOs
+keep `lockdata` and leave out `nfo.PATH_NAMED_MOVIE_FIELDS`: title,
+originaltitle, sorttitle, year **and `premiered`**, because
+`BaseNfoParser` sets `ProductionYear ??= releaseDate.Year` from it.
+
+| File | Name | Year |
+| --- | --- | --- |
+| `The.Release.Group.Movie.2020.1080p.BluRay.x264-GRP.mkv` | `The.Release.Group.Movie` | 2020 |
+| folder `The.Release.Group.Folder.2020.1080p.BluRay.x264-GRP/` | the folder's whole name | 2020 |
+| `Bracketed Release Movie (2021) [1080p] [x265].mkv` | `Bracketed Release Movie` | 2021 |
+| `No.Year.Release.PROPER.REPACK.1080p.WEB-DL.mkv` | `No.Year.Release` | — |
+| `The DVD Club (2018).mkv` | **`The`** | 2018 |
+
+Four things here contradict the plan:
+
+* **Nothing turns dots into spaces.** A scene name comes back dotted.
+* **`CleanDateTimes` runs first and discards everything after the year**, so
+  junk tokens after a year never reach `CleanStrings`. The plan's
+  `A.Proper.Movie.2019.PROPER.REPACK.WEB-DL` therefore tests nothing it
+  meant to. Worse, `proper` in the *title* is a junk token, and it comes back
+  as `A`. It is a second copy of the DVD trap and is not shipped. The no-year
+  row is the one where `CleanStrings` does the work.
+* **A junk token in the title truncates it.** `dvd` is on the list and the
+  list is matched against the whole name, so `The DVD Club` is `The`. That
+  is the trap fixture, and it is named for what it does.
+* **A movie alone in its folder is named after the folder, uncleaned.**
+  `MovieResolver.FindMovie` sets `movie.Name =
+  Path.GetFileName(movie.ContainingFolderPath)` once it has found the single
+  video. The year still comes from the file (`VideoListResolver` copies
+  `Files[0].Year`). So the folder-shaped release should show its full
+  release name as the title. The plan expected the folder and loose shapes
+  to agree.
+
+An NFO with `lockdata` and no title is safe as far as the source goes:
+`MergeData` keeps the existing Name when the incoming one is blank, and the
+backfill keeps the resolver's `ProductionYear`.
+
+**Measure:** `Name` and `ProductionYear` for all five. The folder row is the
+one most likely to surprise.
+
+## 23. Nothing exercised 3D or placeholder stubs — FIXED
+
+`Video3DFormat` and `IsPlaceHolder` both come from the filename alone:
+`Format3DParser` over `NamingOptions.Format3DRules`, and `StubResolver` over
+`StubTypes` for a `.disc`. Nothing in the library had either.
+
+**What shipped.**
+
+* **`STEREO_MOVIES`**, five 640x360-per-eye clips whose frames are packed
+  for real. `Video.stereo` splits the picture into two eyes and stacks them,
+  squeezed for the half layouts, and tags Matroska's `StereoMode`:
+  `Half Side By Side (2020).3d.hsbs.mkv` (Kodi spelling),
+  `Full Side By Side (2020).fsbs.mkv`, `Half Top And Bottom (2020).3d.htab.mkv`,
+  `Full Top And Bottom (2020).ftab.mkv`, and
+  `Matroska Stereo Extension (2020).mk3d`. `verify` re-probes the packed
+  frame size and the `stereo_mode` tag.
+* **`DISC_STUBS`**, one `.disc` per `StubTypes` entry (dvd, hddvd, bluray,
+  brrip, bd25, bd50, vhs, HDTV, PDTV, DSR) plus one with no token. Each file
+  holds Kodi's `<discstub>` XML, which the server never opens. `verify`
+  checks the token and the contents.
+
+Found in source:
+
+* **`.mk3d` is not 3D to Jellyfin.** It is on `VideoFileExtensions` and
+  nowhere else: no `Format3DRules` token is `mk3d`, and nothing in the probe
+  reads `StereoMode`. The `.mk3d` fixture should come back 2D.
+* **`mvc` is skipped.** The token maps to `Video3DFormat.MVC`, but MVC is
+  H.264's multiview extension and ffmpeg cannot encode it. A file called mvc
+  that is ordinary H.264 would misrepresent its own stream.
+* **An NFO could mask these too.** `<fileinfo><streamdetails><video>
+  <format3d>` sets `Video3DFormat`. `nfo.py` writes no `fileinfo`, so it
+  cannot.
+* **A `.disc` with an unknown token is still a stub.** `TryResolveFile`
+  returns true whether or not a rule matched. Only `dvd` and the four bluray
+  tokens change `VideoType`.
+
+**Measure:** `Video3DFormat` for each stereo movie, and `IsPlaceHolder`,
+`VideoType` and playback refusal for each stub.
+
+---
+
 ## Working on these
 
 Read `CLAUDE.md` first — the invariants there all apply, in particular:

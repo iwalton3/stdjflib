@@ -173,6 +173,16 @@ season folder and in a folder of their own · multi-part stacking · trailers
 and extras folders · unicode and right-to-left titles · titles long enough to
 overflow any column
 
+**Naming** items whose name and numbers come from the **path alone**, with
+NFOs that keep `lockdata` and leave those fields out · fourteen episode
+spellings in one season, from `1x02` and `s1 e4` to `[Group][Show][08]` and
+`S01E09E10`, answered by ten different server expressions · season folders
+spelled `S01`, `Season 2` and `season 3` · a fansub-named anime show with no
+season anywhere · scene release names, loose and as a folder · the
+junk-token trap, where `The DVD Club` comes back as `The` · frame-packed
+3D in all four layouts and both spellings, plus a `.mk3d` that is not 3D to
+the server · one `.disc` placeholder stub per stub type
+
 **Remote sources** `.strm` stream files, which are a line of text where a media
 file would be: as a loose movie, in a folder of its own, as an episode, as
 `.strm` tracks in a music library, and as one alternate version of a film whose

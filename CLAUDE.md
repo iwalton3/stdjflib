@@ -15,8 +15,9 @@ things that look like they need a package do not: image work goes through
 ffmpeg (`artwork.py`), and the VobSub and PGS encoders are written by hand
 (`vobsub.py`, `pgs.py`).
 
-Run the tests with `python3 -m unittest discover -s tests -t .` (400 tests,
-well under a second, no ffmpeg). Three of them validate the EPUB writers with
+Run the tests with `python3 -m unittest discover -s tests -t .` (563 tests,
+a few seconds, no ffmpeg; most of it is `test_naming.py`'s restated
+bracket expression backtracking, as the server's does). Three of them validate the EPUB writers with
 **epubcheck** and skip when it is absent — `apt install epubcheck`, which
 costs about four seconds of JVM startup when present. It is a development
 tool, never a dependency: the suite must keep passing on a machine that has
@@ -987,6 +988,48 @@ and `read()` just returns empty, so without the explicit
 hypothetical: the first real run lost Sintel at exactly that point. The check
 plus resume plus `attempts=5` is the whole mechanism — keep all three. Do not
 "simplify" it by trusting `urlopen` to raise.
+
+**A naming fixture's NFO must not answer for its path, and that is checked.**
+Every movie and episode here used to write the title, year, season and
+episode that its filename also said, so the filename parser had no fixture at
+all. The NFO wins because it is read after the resolver
+(`FillMissingEpisodeNumbersFromPath` runs in `BeforeMetadataRefresh`, before
+the providers). The naming fixtures (`RELEASE_NAMES`, `EPISODE_SPELLINGS`,
+`SEASON_FOLDER_SPELLINGS`, `ANIME_EPISODES`) write NFOs with `lockdata` and
+without `nfo.PATH_NAMED_MOVIE_FIELDS` / `PATH_NUMBERED_EPISODE_FIELDS` /
+`PATH_NUMBERED_SEASON_FIELDS`. `premiered` is on the movie list because
+`BaseNfoParser` sets `ProductionYear ??= releaseDate.Year` from it. The
+manifest records the omitted fields and `verify.check_naming` re-reads every
+such NFO. From source, not yet measured: with no title, `MergeData` keeps
+the resolver's Name, because it refuses a blank incoming one.
+
+**`CleanStrings` truncates a title that contains a junk token.** The list
+(`dvd`, `proper`, `se`, `ts`, `dc`, `bd`, `fs`, ...) is matched against the
+whole name with `(.+?)<delimiter><token>(?=<delimiter>|$)`, so `The DVD Club
+(2018)` becomes `The` and `A.Proper.Movie` becomes `A`. `CleanDateTimes`
+runs *first* and keeps only what precedes the year, so junk after a year
+never reaches `CleanStrings`. Nothing turns dots into spaces. And a movie
+alone in its folder is named after the **folder, uncleaned**
+(`MovieResolver.FindMovie`), while its year still comes from the file. Read
+from source; `docs/COVERAGE_GAPS.md` §22 has the table to measure.
+
+**Episode expressions see the whole path, and they collide.** The two date
+rules, `([0-9]+)-([0-9]+)`, the bracket rule and the anime rule are not
+anchored to the filename, so a library root containing `[x]` or
+`2020-01-01` can change an episode's number. A show whose name starts with
+`Episode` switches off the `Foo Bar 889` rule (`(?![Ee]pisode)`). Two
+`part.N` files of one name are stacked into one item by `StackResolver`
+before any episode parsing. `tests/test_naming.py` restates all of it and
+runs every fixture under two roots. Add a spelling there first.
+`docs/COVERAGE_GAPS.md` §21 lists the spellings the plan wanted that do not
+parse.
+
+**`Video3DFormat` is the filename's, and `.mk3d` is not 3D.**
+`Format3DParser` tokenises the path on `( ) - . _ [ ]` and space, and the
+probe never reads Matroska's `StereoMode`, so the `.mk3d` fixture should
+resolve as 2D. The frames are still packed for real (`Video.stereo`) and
+tagged. `mvc` has no fixture because nothing in ffmpeg encodes MVC, and a
+file called mvc that is not would misrepresent its own stream.
 
 ## Jellyfin server gotchas
 
