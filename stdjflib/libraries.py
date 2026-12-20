@@ -1845,13 +1845,22 @@ def build_home_videos(root: str, cfg) -> list[dict]:
 
 def build_music_videos(root: str, cfg) -> list[dict]:
     made = []
+    # Files are named by track alone. A name that starts with its folder's
+    # ("The Reference Tones - Reprise.mp4") is read by Jellyfin as another
+    # VERSION of one item, and a folder that resolves to a single item
+    # becomes that item -- so the old names left no Folder in the library
+    # and Reprise invisible. Two distinctly named videos keep the artist a
+    # Folder, which is what jellyfin-web's default Folders tab shows (#877
+    # in jellyfin-mpv-shim). Nightly Build stays a lone video on purpose:
+    # the collapsed shape is real too.
     for artist, tracks in (("The Reference Tones", ["Opening", "Reprise"]),
+                           ("Artist A", ["One", "Two"]),
                            ("Nightly Build", ["Modern Codecs"])):
         for i, track in enumerate(tracks, 1):
             rec = _short(track, f"mv-{artist}-{i}", duration=10,
                          video=Video(width=1280, height=720, bitrate="1500k"))
             rec = _clip(rec, container="mp4")
-            path = os.path.join(root, artist, f"{artist} - {track}.mp4")
+            path = os.path.join(root, artist, f"{track}.mp4")
             if _emit(rec, path, cfg):
                 if not cfg.dry_run:
                     nfo.musicvideo(os.path.splitext(path)[0] + ".nfo",
