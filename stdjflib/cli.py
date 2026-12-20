@@ -144,6 +144,12 @@ def _parser() -> argparse.ArgumentParser:
                              "to limit it, repeat for more")
         sp.add_argument("--server-name", default="stdjflib QA",
                         help="the name the server reports")
+        sp.add_argument("--published-address", default=None, metavar="URL",
+                        help="the LocalAddress the server reports, e.g. "
+                             "http://192.168.122.1:8096 so a client in a VM is "
+                             "offered an address it can reach (default: the "
+                             "server's own guess, which for a container is "
+                             "the address inside it)")
         sp.add_argument("--autodiscovery", action="store_true",
                         help="answer `who is JellyfinServer?` on UDP 7359, so "
                              "a client's own server discovery can be tested "
@@ -722,6 +728,7 @@ def _provision_kwargs(args) -> dict:
         "server_name": args.server_name,
         "tuner_type": args.tuner_type,
         "tuner_count": args.tuner_count,
+        "published_address": args.published_address,
     }
 
 

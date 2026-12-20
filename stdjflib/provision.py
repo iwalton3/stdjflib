@@ -682,6 +682,20 @@ def create_api_collections(jf: Jellyfin, root: str, server_root: str,
     return made
 
 
+def set_published_address(jf: Jellyfin, url: str | None) -> None:
+    """What `/System/Info/Public` reports as `LocalAddress`: ``url`` for every
+    client, or (None) the server's own guess again.
+
+    Through `PublishedServerUriBySubnet` with the subnet `all`. Measured on
+    12.2 and 10.11.11: it takes effect at once, no restart. Cleared when not
+    given, because the setting lives in the server's state and outlives the
+    run that asked for it.
+    """
+    network = jf.get("/System/Configuration/network") or {}
+    network["PublishedServerUriBySubnet"] = [f"all={url}"] if url else []
+    jf.post("/System/Configuration/network", body=network, expect_json=False)
+
+
 def disable_remote_providers(jf: Jellyfin) -> int:
     """Switch the internet providers off server-wide, as well as per library.
 
@@ -801,7 +815,8 @@ def provision(jf: Jellyfin, root: str, *, admin_password: str,
               replace: bool = False, scan: bool = True,
               media_root: str | None = None, still_alive=None,
               live_tv_url: str | None = None, tuner_type: str = "m3u",
-              tuner_count: int = 0, say=_say) -> dict:
+              tuner_count: int = 0, published_address: str | None = None,
+              say=_say) -> dict:
     """Set up a server from whatever state it is in. Safe to re-run."""
     say("Waiting for the server")
     info = jf.wait_until_up(still_alive=still_alive)
@@ -820,6 +835,10 @@ def provision(jf: Jellyfin, root: str, *, admin_password: str,
 
     count = disable_remote_providers(jf)
     say(f"Internet metadata off for {count} item types, server-wide")
+
+    set_published_address(jf, published_address)
+    if published_address:
+        say(f"Published address: {published_address}")
 
     # The server may see the library at a different path than we do — a
     # container mount, most obviously — so what goes into the API is not
